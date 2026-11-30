@@ -32,7 +32,7 @@ const FALSE_ALARM_MAX_RISE_MV = 300; // ending this much above the pre-drop leve
 const HOLD_MIN_MS = 20 * MIN; // after a gap in the data, wait at least this long for the backlog
 const HOLD_MAX_MS = 2 * HOUR; // ...and at most this long
 const OFFLINE_ALERT_MS = 6 * HOUR; // a silent tracker is alerted after this long (sooner only if the fuel changed)
-const OFFLINE_MOVING_ALERT_MS = 2 * HOUR; // ...or after this long when it went quiet while driving (user, 2026-11-23)
+const OFFLINE_MOVING_ALERT_MS = 30 * MIN; // ...or after this long when it went quiet while driving (user, 2026-11-30: 30 min; was 2 h)
 const OUTAGE_LEVEL_MS = 3 * HOUR; // a trusted level this old at most stands for the level when it went quiet
 
 /** Alert types the backend itself can produce, plus fallbacks for the detector's types. */
