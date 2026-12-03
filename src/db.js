@@ -116,7 +116,7 @@ export class Store {
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?)`),
       alertIdByKey: p('SELECT id FROM alerts WHERE key = ?'),
       getAlert: p('SELECT * FROM alerts WHERE id = ?'),
-      pendingDrains: p(`SELECT * FROM alerts WHERE type = 'fuel_drain' AND extra LIKE '%"pending":true%' ORDER BY t`),
+      pendingDrains: p(`SELECT * FROM alerts WHERE type = 'fuel_drain' AND (extra LIKE '%"pending":true%' OR extra LIKE '%"watching":true%') ORDER BY t`),
       ack: p('UPDATE alerts SET acked = ?, acked_at = ?, updated_at = ? WHERE id = ?'),
       ackAll: p('UPDATE alerts SET acked = 1, acked_at = ?, updated_at = ? WHERE acked = 0'),
       ackAllImei: p('UPDATE alerts SET acked = 1, acked_at = ?, updated_at = ? WHERE acked = 0 AND imei = ?'),

@@ -48,7 +48,8 @@ function series(start, segs, step = 2 * MIN) {
   const gapEnd = a[a.length - 1].t + 4 * HOUR;
   const b = series(gapEnd, [{ min: 600, from: 220 }]);
   const c = gapCases({ rows: [...a, ...b], from: T - 7 * HOUR, to: T + 24 * HOUR, cal, th });
-  check('GPS gap: 80 L lower after a 4 h silence parked -> case', c.length === 1 && c[0].rule === 'gap' && Math.abs(c[0].lostL - 80) < 3, c[0]);
+  // 80 L lower; up to 3 idle hours are allowed for since 2026-12-03 (30 L here), 50 L unexplained
+  check('GPS gap: 80 L lower after a 4 h silence parked -> case', c.length === 1 && c[0].rule === 'gap' && c[0].facts.before.v - c[0].facts.after.v === 80 && Math.abs(c[0].lostL - 50) < 3, c[0]);
   const flat = series(gapEnd, [{ min: 600, from: 300 }]);
   check('GPS gap: same level after -> no case', gapCases({ rows: [...a, ...flat], from: T - 7 * HOUR, to: T + 24 * HOUR, cal, th }).length === 0);
   // turned up 200 km away 4 h later, 220 L: 100 L/h ceiling covers 80 L -> no case
@@ -172,7 +173,9 @@ function series(start, segs, step = 2 * MIN) {
     check('second opinion: a second run asks nothing new', asked.length === n, asked.length);
     check('nightly run twice: no duplicate cases', again === 0 && engine.queryAlerts({ types: ['auto_check'], limit: 50 }).length === list.length, again);
     const id = list[0]?.id;
-    const rv = id ? engine.reviewAlert(id, { verdict: 'false_alarm', note: 'test' }) : null;
+    // 30 L or more: a second person must agree (2026-12-03)
+    if (id) engine.reviewAlert(id, { verdict: 'false_alarm', reason: 'sensor', note: 'test' }, 'p1');
+    const rv = id ? engine.reviewAlert(id, { verdict: 'false_alarm', reason: 'sensor', note: 'test' }, 'p2') : null;
     check('a person can mark an automatic-check case', rv?.verdict === 'false_alarm', rv?.verdict);
     // due only once a day, after 01:00 local
     engine.historyReady = true;

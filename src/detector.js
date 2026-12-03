@@ -134,6 +134,11 @@ const RATE_PERCENTILE = 0.75; // trip allowance uses this percentile of the lear
 const RUN_V_MARGIN_MV = 1000; // engine running = voltage within this of the driving voltage
 const GAP_DRIVE_KMH = 50; // driving time inside a silence = distance / this (the rest of it was a stop)
 const DRIVE_SILENCE_MS = 6 * HOUR; // a longer silence is not judged for driving time
+// A tracker silence inside a stop that never settled (2026-12-03, 2076УЕУ: 40 L taken in a
+// 21 min silence, then it drove off at once): the readings on both sides were taken standing at
+// the same spot, so they are compared with a small margin; the level on the way out must agree.
+const SILENT_MARGIN_MV = 150;
+const SILENT_MATCH_MV = 300; // the level before the silence may sit at most this far above the drive-in estimate
 const ROAD_FACTOR = 1.3; // road distance ~ straight line x this, when the odometer is unknown
 
 function median(values) {
@@ -503,6 +508,8 @@ export class VehicleDetector {
       arrivalRough: this.calmMedian(inWin, 400),
       arrivalP10: this.p10Level(inWin),
       early: [], // stationary readings before the first power cut
+      seen: [], // every valid powered stationary reading of the stop, settle time included (last 20)
+      silent: null, // a tracker silence before the stop settled { pre, gapMs, engineMs, post: [], done }
       preOff: null, // best level before the power cut { level, t, margin, kind, engineMs }
       postOn: [], // readings since power last came back
       bridged: false,
@@ -644,6 +651,17 @@ export class VehicleDetector {
   // with readings after its last settled level. The drive-out estimate judges it.
   planDriveOut(stop, s) {
     if (this.pendingOut && (this.pendingOut.departT === s.t || this.pendingOut.out1 != null)) return;
+    const sil = stop.silent;
+    if (!stop.ref && sil && !sil.done && sil.post.length) {
+      // a silence in a stop that never settled: the standing level after it, checked on the way out
+      const post = this.briefLevel(sil.post)?.level ?? sil.post[sil.post.length - 1].f;
+      sil.done = true;
+      const { th } = this.settings();
+      if (sil.pre.level - post - this.silentAllowance(sil, th) >= th.drainParkedMv + SILENT_MARGIN_MV) {
+        this.pendingOut = { pre: sil.pre, departT: s.t, ...this.mark(), bridge: false, silent: { post, gapMs: sil.gapMs }, out1: null, out1T: null };
+        return;
+      }
+    }
     let pre = null;
     if (stop.ref && stop.last) {
       if (stop.lastReadingT != null && stop.lastReadingT - stop.last.t > 2 * MIN && !stop.preOff) {
@@ -675,6 +693,12 @@ export class VehicleDetector {
       const p10 = this.p10Level(win);
       const out = p10 ?? this.calmMedian(win, 300);
       if (out == null) return;
+      if (po.silent) {
+        // the level stays down on the way out: the drop across the silence was real
+        this.pendingOut = null;
+        if (out <= po.silent.post + CONFIRM_TOL_MV) this.silentAlert(s, po.pre, po.silent.post, po.silent.gapMs, false, cal);
+        return;
+      }
       const allowance = this.driveOutAllowance(po, th);
       const margin = Math.max(po.pre.margin, p10 != null ? P10_MARGIN_MV : ROUGH_MARGIN_MV);
       if (this.trace) this.trace({ kind: 'driveout', t: s.t, pre: po.pre, out, allowance, margin });
@@ -700,10 +724,46 @@ export class VehicleDetector {
     if (out2 <= po.out1 + CONFIRM_TOL_MV) this.driveOutAlert(s, po, po.out1, false, cal);
   }
 
+  // The level before a silence in a stop that never settled: two or more standing readings that
+  // agree, taken before the silence, and not far above the drive-in estimate (a probe still
+  // sloshing right after stopping reads high).
+  silentPre(stop) {
+    if (this.jumpRate > 0.005) return null;
+    const b = this.briefLevel(stop.seen);
+    if (!b) return null;
+    if (stop.arrivalP10 != null && b.level - stop.arrivalP10 > SILENT_MATCH_MV) return null;
+    return { level: b.level, t: b.t, margin: SILENT_MARGIN_MV, kind: 'silent', engineMs: this.engineMs };
+  }
+
+  silentAllowance(sil, th) {
+    return (Math.max(0, this.engineMs - sil.pre.engineMs) / HOUR) * th.consumptionMvPerHour * IDLE_BURN_FACTOR;
+  }
+
+  // The stop settled after the silence: its first settled level against the one before.
+  silentCheck(s, stop, level, th, cal) {
+    const sil = stop.silent;
+    sil.done = true;
+    if (sil.pre.level - level - this.silentAllowance(sil, th) >= th.drainParkedMv + SILENT_MARGIN_MV) {
+      this.silentAlert(s, sil.pre, level, sil.gapMs, true, cal);
+    }
+  }
+
+  silentAlert(s, pre, post, gapMs, settled, cal) {
+    if (this.prevStopLevel) this.tripDrainFrom = this.prevStopLevel.t; // not again at the trip check
+    this.alert(s, 'fuel_drain', 'Fuel drop while the tracker was silent',
+      `Fuel fell by about ${this.fmtChange(pre.level, post, cal)} at a stop while the tracker sent no data for ${fmtDuration(gapMs)} ` +
+      `(about ${this.fmtLevel(pre.level, cal)} before the silence, ${this.fmtLevel(post, cal)} after it${settled ? '' : ', still down on the way out'}). Possible theft.`,
+      { fromT: pre.t, amountMv: Math.round(pre.level - post), fromMv: Math.round(pre.level), toMv: Math.round(post) });
+  }
+
   // The next settled level decides a drive-out check still open.
   resolveDriveOut(s, level, th, cal) {
     const po = this.pendingOut;
     this.pendingOut = null;
+    if (po.silent) {
+      if (level <= po.silent.post + CONFIRM_TOL_MV) this.silentAlert(s, po.pre, po.silent.post, po.silent.gapMs, false, cal);
+      return;
+    }
     if (s.t - po.departT > DRIVE_OUT_MAX_MS || this.unknownGaps !== po.unknownGaps) return;
     if (po.out1 != null) {
       if (level <= po.out1 + CONFIRM_TOL_MV) this.driveOutAlert(s, po, po.out1, false, cal);
@@ -1002,6 +1062,15 @@ export class VehicleDetector {
       stop.early.push({ t: s.t, f });
       if (stop.early.length > 20) stop.early.shift();
     }
+    if (!stop.preOff) {
+      if (dt > GAP_MS && !stop.ref && !stop.silent) {
+        const pre = this.silentPre(stop);
+        if (pre) stop.silent = { pre, gapMs: dt, post: [], done: false };
+      }
+      if (stop.silent && !stop.silent.done) stop.silent.post.push({ t: s.t, f });
+      stop.seen.push({ t: s.t, f });
+      if (stop.seen.length > 20) stop.seen.shift();
+    }
     if (s.t - stop.startT < SETTLE_MS) return;
     if (stop.skipNext) { stop.skipNext = false; return; }
     if (stop.preOff) stop.postOn.push({ t: s.t, f });
@@ -1129,6 +1198,7 @@ export class VehicleDetector {
       this.bridgeCheck(s, stop.preOff, { level, t, margin: 0 }, 0, th, cal);
     }
     if (this.pendingOut) this.resolveDriveOut(s, level, th, cal);
+    if (stop.silent && !stop.silent.done) this.silentCheck(s, stop, level, th, cal);
     if (this.prevStopLevel) {
       this.checkTrip(s, level, rough, th, cal);
     } else if (rough && level - rough.level >= th.refuelMv + ROUGH_MARGIN_MV) {

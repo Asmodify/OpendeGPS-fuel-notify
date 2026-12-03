@@ -25,8 +25,7 @@ const HOUR = 3600e3;
 const SUMMARY_LONG_TTL = 10 * 60e3; // see alertsChangedForSummary
 const MIN = 60e3;
 const DAY = 24 * HOUR;
-const DRAIN_CONFIRM_MS = 5 * HOUR; // a fuel drop must stay down this long before it is alerted
-const PENDING_TITLE = 'Possible fuel drop — checking (5 h)';
+const DRAIN_CONFIRM_MS = 5 * HOUR; // a fuel drop is watched this long for the level coming back (sensor misreading)
 const FALSE_ALARM_TITLE = 'False alarm — fuel sensor misreading (level came back)';
 const FALSE_ALARM_MAX_RISE_MV = 300; // ending this much above the pre-drop level = refuel on top, not a misreading
 const HOLD_MIN_MS = 20 * MIN; // after a gap in the data, wait at least this long for the backlog
@@ -1001,13 +1000,12 @@ export class Engine {
     const extra = {};
     for (const [k, v] of Object.entries(a)) if (!KNOWN_ALERT_FIELDS.has(k) && v !== undefined) extra[k] = v;
     let title = a.title ? String(a.title) : meta?.label || type;
-    // Sensors sometimes misread: a fuel drop is held back as "checking" for DRAIN_CONFIRM_MS and
-    // only becomes a critical alert if the level has not come back by then (checkPendingDrains).
-    const pending = type === 'fuel_drain' && severity === 'critical';
-    if (pending) {
-      Object.assign(extra, { pending: true, pendingUntil: t + DRAIN_CONFIRM_MS, origTitle: title });
-      severity = 'info';
-      title = PENDING_TITLE;
+    // A fuel drop is alerted at once (2026-12-03: the 5 h hold let a 40 L theft go unseen) and
+    // then watched for DRAIN_CONFIRM_MS: if the level comes back it was a sensor misreading and
+    // is closed as a false alarm (checkPendingDrains). Rows saved before that change carry
+    // pending: true and are still settled the old way.
+    if (type === 'fuel_drain' && severity === 'critical') {
+      Object.assign(extra, { watching: true, watchUntil: t + DRAIN_CONFIRM_MS });
     }
     const row = {
       key, imei, name: a.name ?? imei, type, severity, t, fromT,
@@ -1032,9 +1030,7 @@ export class Engine {
       if (LEDGER_TYPES.includes(type)) this.ledger?.touch('new fuel event');
       // a refuel after a drop: the level coming back no longer proves the drop was a misreading
       if (type === 'refuel' && imei) this.markRefuelAfterDrains(imei, fromT ?? t);
-      if (pending) {
-        log('info', `Fuel drop on ${shortName(row.name ?? imei)} held for a ${DRAIN_CONFIRM_MS / HOUR} h check - ${row.detail}`);
-      } else if (mode === 'live') {
+      if (mode === 'live') {
         const view = this.alertView(this.db.getAlert(res.id));
         log('info', `ALERT [${severity}] ${view.shortName || imei}: ${view.title} - ${view.detail}`);
         this.hub?.broadcast('alert', view);
@@ -1058,6 +1054,12 @@ export class Engine {
       for (const [k, v] of Object.entries(patch)) {
         if (PATCH_COLUMNS.has(k)) cols[k] = v;
         else if (v !== undefined && /^[A-Za-z][A-Za-z0-9_]{0,40}$/.test(k)) more[k] = v;
+      }
+      if (row.type === 'fuel_drain' && parseExtra(row.extra).watching === true && cols.severity === 'info' && 'amountMv' in cols && cols.amountMv === null) {
+        // alerted at once, and now the detector saw the level come back: a sensor misreading
+        cols.title = FALSE_ALARM_TITLE;
+        Object.assign(more, { watching: false, falseAlarm: true });
+        broadcast = true;
       }
       if (isPendingDrain(row)) {
         if (cols.severity === 'info' && 'amountMv' in cols && cols.amountMv === null) {
@@ -1134,11 +1136,17 @@ export class Engine {
         // it: a level that ends higher than before the drop means fuel was added on top of it.
         const back = level !== null && fromMv !== null && amount &&
           fromMv - level <= Math.max(80, 0.15 * amount) && level - fromMv < FALSE_ALARM_MAX_RISE_MV;
+        const watching = x.watching === true; // alerted at once: only a false alarm changes anything now
         if (!x.refuelSeen && back) {
           cols = {
             severity: 'info', title: FALSE_ALARM_TITLE, amountMv: null,
-            extra: JSON.stringify({ ...x, pending: false, falseAlarm: true, dipMv: amount, recoveredMv: Math.round(level) }),
+            extra: JSON.stringify({ ...x, pending: false, watching: false, falseAlarm: true, dipMv: amount, recoveredMv: Math.round(level) }),
           };
+        } else if (watching) {
+          if (now >= (num(x.watchUntil) ?? row.t + DRAIN_CONFIRM_MS)) {
+            this.db.updateAlert(row.id, { extra: JSON.stringify({ ...x, watching: false, stayedDownAt: now }) });
+          }
+          continue;
         } else if (now >= (num(x.pendingUntil) ?? row.t + DRAIN_CONFIRM_MS)) {
           confirmed = true;
           cols = {
@@ -1154,6 +1162,7 @@ export class Engine {
         this.ledger?.touch(confirmed ? 'fuel drop confirmed' : 'fuel drop was a misreading');
         const view = this.alertView(this.db.getAlert(row.id));
         log('info', `${confirmed ? 'ALERT [critical]' : 'False alarm (level came back):'} ${view.shortName || row.imei}: ${view.title} - ${view.detail}`);
+        if (!confirmed && watching && !row.historical) this.hub?.broadcast('alert', view); // the alarm already shown is withdrawn
         if (confirmed && !row.historical) {
           this.hub?.broadcast('alert', view);
           try {

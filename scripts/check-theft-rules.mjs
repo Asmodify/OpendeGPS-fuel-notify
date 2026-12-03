@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { gapCases, sensorDay, sensorCase, nightlyCase, balanceCase } from '../src/autocheck.js';
+import { VehicleDetector } from '../src/detector.js';
 
 const MIN = 60e3;
 const HOUR = 60 * MIN;
@@ -116,6 +117,58 @@ function stand(t, h, l, lat, lng, odo) {
   assert.equal(engine.alertView(db.getAlert(d3)).verdict, 'false_alarm');
   assert.equal(engine.auditFalseAlarms(), null, 'runs once');
   pass(`audit: ${res.moved} moved, ${res.reopened.length} opened again, small unexplained one kept`);
+  db.close?.();
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+// 9. silent stop (2076УЕУ 12-03): stops, tracker silent 21 min, 40 L gone, drives off at once
+{
+  const tab = [[0, 0], [420, 30], [870, 60], [1800, 120], [2270, 150], [2710, 180], [3150, 210]];
+  const m = (L) => { for (let i = 1; i < tab.length; i++) if (L <= tab[i][1]) { const [a, b] = tab[i - 1], [c, d] = tab[i]; return Math.round(a + (c - a) * (L - b) / (d - b)); } };
+  const c2 = { emptyMv: 0, fullMv: 8630, tankLiters: 590, table: tab };
+  const run = (after, afterSettled) => {
+    let sd = 7; const rnd = () => ((sd = sd * 16807 % 2147483647) / 2147483647);
+    const rows = []; let t = Date.parse('2026-12-03T02:13:00Z');
+    for (let k = 0; k < 60; k++) { rows.push({ t, f: m(157 + (rnd() - 0.5) * 12), spd: 30 + rnd() * 25, ign: 1, pwr: 28100, lat: 42.6725 + k * 4e-4, lng: 109.958 }); t += 10e3; }
+    for (const [dt, L, sp, p] of [[0, 153.5, 6, 26300], [15e3, 153.5, 6, 26266], [60e3, 159.1, 0, 25833], [84e3, 159.1, 0, 25741]]) rows.push({ t: t + dt, f: m(L), spd: sp, ign: 1, pwr: p, lat: 42.69676, lng: 109.95348 });
+    t += 84e3 + 21 * MIN + 13e3;
+    if (afterSettled) { for (let k = 0; k < 15; k++) { rows.push({ t, f: m(after), spd: 0, ign: 1, pwr: 25000, lat: 42.69676, lng: 109.95348 }); t += MIN; } }
+    else rows.push({ t, f: m(after), spd: 0, ign: 1, pwr: 27991, lat: 42.69676, lng: 109.95347 });
+    t += 105e3;
+    for (let k = 0; k < 130; k++) { rows.push({ t, f: m(after - 4 + (rnd() - 0.5) * 12), spd: 15 + rnd() * 30, ign: 1, pwr: 28050, lat: 42.6999 + k * 6e-4, lng: 109.95 - k * 3e-4 }); t += 10e3; }
+    const got = [];
+    const det = new VehicleDetector({ imei: '1', name: 'T', hasFuel: true }, () => ({ th: {}, cal: c2 }), (a) => { got.push(a); return got.length; }, () => {});
+    for (const r of rows) det.push(r);
+    return got.filter((a) => a.type === 'fuel_drain');
+  };
+  const hit = run(118.9, false);
+  assert.equal(hit.length, 1, 'the 40 L drop across the silence is alerted');
+  assert.match(hit[0].detail, /tracker sent no data for 21 min/);
+  assert.equal(run(157, false).length, 0, 'no drop across the silence: no alert');
+  assert.equal(run(119, true).length, 1, 'stays parked after the silence: alerted when it settles');
+  pass(`silent stop: ${hit[0].detail.match(/about (\d+ L)/)[1]} across a 21 min silence is alerted on the way out; no drop, no alert`);
+}
+
+// 10. a fuel drop is alerted at once (no 5 h hold) and withdrawn if the level comes back
+{
+  const { Store } = await import('../src/db.js');
+  const { Engine } = await import('../src/engine.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fw-instant-'));
+  const db = new Store(dir);
+  const sent = [];
+  const hub = { broadcast: (k, v) => sent.push([k, v]) };
+  const engine = new Engine({ cfg: { thresholds: {}, defaultCalibration: cal, calibrations: {}, timezone: 'Asia/Ulaanbaatar', dataDir: dir }, db, hub });
+  engine.raiseAlert({ key: 'i1', imei: '1', name: 'T', type: 'fuel_drain', severity: 'critical', t: Date.now(), title: 'Fuel drop while parked', detail: 'x', amountMv: 600, fromMv: 2400, toMv: 1800 }, 'live');
+  const id = db.alertIdByKey('i1');
+  const v = engine.alertView(db.getAlert(id));
+  assert.equal(v.severity, 'critical');
+  assert.equal(v.pending, false);
+  assert.ok(sent.some(([k, a]) => k === 'alert' && a.id === id && a.severity === 'critical'), 'broadcast at once');
+  engine.patchAlert(id, { severity: 'info', amountMv: null }, true);
+  const back = engine.alertView(db.getAlert(id));
+  assert.equal(back.severity, 'info');
+  assert.match(back.title, /Худал|False alarm|буруу|эргэж/i);
+  pass('a fuel drop is alerted at once and withdrawn as a false alarm when the level comes back');
   db.close?.();
   fs.rmSync(dir, { recursive: true, force: true });
 }

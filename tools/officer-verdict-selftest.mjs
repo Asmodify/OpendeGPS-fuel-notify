@@ -43,7 +43,9 @@ try {
   const aFresh = drain(NOW - 1 * HOUR, 'too fresh');
   // an earlier case a person already judged, with a note: shown to the officer as an example
   const aOld = drain(NOW - 20 * HOUR, 'judged by a person');
-  engine.reviewAlert(aOld, { verdict: 'false_alarm', note: 'busad mahindaa ogson' });
+  // since 2026-12-03 a false alarm needs a reason, and a second person when 30 L or more
+  engine.reviewAlert(aOld, { verdict: 'false_alarm', reason: 'sensor', note: 'Мэдрэгч хэлбэлзсэн' }, 'p1');
+  engine.reviewAlert(aOld, { verdict: 'false_alarm', reason: 'sensor', note: 'Мэдрэгч хэлбэлзсэн' }, 'p2');
 
   const answers = {
     'case 1': { view: 'likely_normal', confidence: 85, verdict: 'false_alarm', note: 'Явж байхад хэвийн зарцуулалт' },
@@ -62,8 +64,9 @@ try {
   await engine.officerChain;
   const v = (id) => engine.alertView(db.getAlert(id));
   check('sweep: asks about settled drops nobody marked, skips a fresh one and a judged one', n === 3 && asked.length === 3 && !asked.some((x) => x.detail.includes('too fresh')), { n, asked: asked.length });
-  check('sweep: the person\'s earlier verdict and note are sent as an example', asked[0]?.examples?.some((e) => e[2] === 'Худал дохио' && e[3] === 'busad mahindaa ogson'), asked[0]?.examples);
-  check('officer marks a false alarm, with its note, as the officer\'s', v(a1).verdict === 'false_alarm' && v(a1).reviewedBy === 'officer' && v(a1).note === 'Явж байхад хэвийн зарцуулалт', v(a1));
+  check('sweep: the person\'s earlier verdict and note are sent as an example', asked[0]?.examples?.some((e) => String(e[2]).startsWith('Худал дохио') && String(e[3]).includes('Мэдрэгч хэлбэлзсэн')), asked[0]?.examples);
+  // the officer may clear a drop only when the meter shows no loss (2026-12-03): this one fell
+  check('officer does not clear a drop the meter shows', v(a1).verdict === 'unchecked', v(a1));
   check('officer marks a theft', v(a2).verdict === 'confirmed' && v(a2).reviewedBy === 'officer');
   check('an unsure case stays unchecked', v(a3).verdict === 'unchecked' && v(a3).reviewedBy === null);
   check('the opinion line is added to the text once', (db.getAlert(a1).detail.match(/Хоёр дахь дүгнэлт/g) || []).length === 1, db.getAlert(a1).detail);
@@ -72,7 +75,8 @@ try {
   // a person's click replaces the officer's verdict; a note alone keeps who gave it
   engine.reviewAlert(a2, { note: 'Жолоочоос асуусан' });
   check('a note alone keeps the officer as the reviewer', v(a2).reviewedBy === 'officer' && v(a2).note === 'Жолоочоос асуусан');
-  engine.reviewAlert(a2, { verdict: 'false_alarm' });
+  engine.reviewAlert(a2, { verdict: 'false_alarm', reason: 'sensor' }, 'p1');
+  engine.reviewAlert(a2, { verdict: 'false_alarm', reason: 'sensor' }, 'p2');
   check('a person\'s verdict replaces the officer\'s', v(a2).verdict === 'false_alarm' && v(a2).reviewedBy === 'person');
 
   // nothing is asked twice; the hourly gate holds
@@ -84,7 +88,8 @@ try {
   // a person's verdict arriving while the officer is thinking wins
   const a4 = drain(NOW - 5 * HOUR, 'case 2 race');
   engine.secondOpinionFn = async () => {
-    engine.reviewAlert(a4, { verdict: 'false_alarm' });
+    engine.reviewAlert(a4, { verdict: 'false_alarm', reason: 'sensor' }, 'p1');
+    engine.reviewAlert(a4, { verdict: 'false_alarm', reason: 'sensor' }, 'p2');
     return { view: 'likely_theft', label: 'x', confidence: 95, verdict: 'confirmed', note: 'x', reason: 'x', checks: [], model: 'test' };
   };
   await engine.secondOpinions([a4]);
