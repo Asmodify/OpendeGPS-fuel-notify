@@ -44,9 +44,9 @@ Answer with view likely_theft, unclear or likely_normal, a confidence 0-100, a r
 
 Then give the verdict a reviewer would click, which counts in the company's fuel ledger:
 - confirmed (Хулгай батлагдсан): the meter clearly shows fuel that left the tank and nothing in the evidence explains it (no refuel, no matching km or idle hours, no level coming back). Only with view likely_theft.
-- false_alarm (Худал дохио): the evidence shows it is normal: burn that matches the km and idle hours, sloshing while driving, a dip that came back, a sensor fault, or the same situation the company's people already marked a false alarm. Only with view likely_normal.
+- false_alarm (Худал дохио): the evidence shows it is normal: burn that matches the km and idle hours, sloshing while driving, a dip that came back, or a sensor fault. Only with view likely_normal. Fuel handed to another truck, poured into a heater's tank or a can, or taken at a camp is never a false alarm: the fuel left this tank (people now mark that Шилжүүлсэн, and its litres stay counted). A fall at a stop that stays down, beyond idling, is never likely_normal.
 - unchecked: anything you are not sure about, or with view unclear. A person then decides. When in doubt, choose unchecked: a wrong false_alarm hides a theft, a wrong confirmed blames a driver.
-The confidence is how sure you are of the verdict. Write the note the way a reviewer writes theirs in a few words (for example "Явж байхад хэвийн зарцуулалт, 120 км-т 95 л" or "Зогсоолд 64 л буурч эргэж ирээгүй"). Earlier verdicts of the company's people, with their notes, are given when there are some: follow their reasoning where the situation matches.`;
+The confidence is how sure you are of the verdict. Write the note the way a reviewer writes theirs in a few words (for example "Явж байхад хэвийн зарцуулалт, 120 км-т 95 л" or "Зогсоолд 64 л буурч эргэж ирээгүй"). Earlier verdicts of the company's people, with their notes, are given when there are some: follow their reasoning where the situation matches, but never their excuse for fuel that left the tank.`;
 
 let client = null;
 function getClient() {

@@ -37,7 +37,9 @@ const TYPE_ICON = {
   drive_rest_soon: 'clock', drive_no_rest: 'clock', auto_check: 'evidence',
 };
 // Owner's verdict on a fuel drain (saved in the Excel fuel ledger)
-const VERDICTS = { unchecked: 'Шалгаагүй', confirmed: 'Хулгай батлагдсан', false_alarm: 'Худал дохио' };
+const VERDICTS = { unchecked: 'Шалгаагүй', confirmed: 'Хулгай батлагдсан', false_alarm: 'Худал дохио', moved: 'Шилжүүлсэн' };
+// why it is a false alarm (the server asks for one); fuel given away is "Шилжүүлсэн", not a false alarm
+const FA_REASONS = { sensor: 'Мэдрэгчийн алдаа', recovered: 'Түвшин эргэж ирсэн', normal_burn: 'Хэвийн зарцуулалт' };
 const LEDGER_TYPES = ['refuel', 'fuel_drain'];
 const REVIEW_TYPES = [...LEDGER_TYPES, 'auto_check']; // cards a person marks or notes
 const NOTE_MAX = 500;
@@ -1592,9 +1594,16 @@ function reviewControls(a) {
   return html`<div class="al-review" data-id="${a.id}">
     ${drain ? html`<div class="seg small verdict-seg" role="group" aria-label="Таны дүгнэлт">
       ${vb('confirmed', 'Хулгай батлагдсан', 'Та шалгасан: түлш үнэхээр хулгайлагдсан эсвэл алдагдсан')}
-      ${vb('false_alarm', 'Худал дохио', 'Та шалгасан: түлш алдагдаагүй (Excel-ийн нийлбэрт тооцохгүй)')}
+      ${vb('moved', 'Шилжүүлсэн', 'Түлшийг өөр машин, халаагуурын сав, канистр руу өгсөн: хулгай биш ч литр нь нийлбэрт үлдэнэ')}
+      ${vb('false_alarm', 'Худал дохио', 'Та шалгасан: түлш алдагдаагүй (шалтгаан сонгоно; 30 л-ээс их бол өөр хүн дахин батална)')}
       ${a.verdict !== 'unchecked' ? vb('unchecked', 'Буцаах', 'Шалгаагүй болгох') : ''}
-    </div>` : ''}
+    </div>
+    <div class="seg small verdict-seg fa-reasons" role="group" aria-label="Худал дохио: шалтгаан" hidden>
+      ${Object.entries(FA_REASONS).map(([k, label]) => html`<button type="button" class="js-fareason" data-id="${a.id}" data-r="${k}">${label}</button>`)}
+    </div>
+    ${a.faPending ? html`<span class="tag hist" title="Нэг хүн Худал дохио гэж тэмдэглэсэн. 30 л-ээс их тул өөр хүн дахин дарж батална; тэр хүртэл нийлбэрт тооцно.">Худал дохио: 2 дахь хүн батлах (${a.faPending.reason || ''})</span>` : ''}
+    ${a.verdict === 'false_alarm' && a.faReason ? html`<span class="muted small">${a.faReason}</span>` : ''}
+    ${a.reopened && a.verdict === 'unchecked' ? html`<span class="tag hist" title="Өмнө нь шалтгаангүй Худал дохио гэж тэмдэглэсэн байсныг дахин нээсэн">Дахин шалгах</span>` : ''}` : ''}
     <label class="al-note-wrap"><span class="sr-only">Тэмдэглэл</span>
       <input type="text" class="al-note js-note" data-id="${a.id}" data-saved="${a.note}" value="${a.note}" maxlength="${NOTE_MAX}" placeholder="${drain ? 'Тэмдэглэл нэмэх (хэн, юу олдсон…)' : 'Тэмдэглэл нэмэх (станц, баримт…)'}" autocomplete="off" spellcheck="false" title="Enter дарах эсвэл нүднээс гарахад хадгалагдана; Excel файлд орно">
     </label>
@@ -1645,13 +1654,18 @@ async function saveReview(id, body, stateEl) {
     return false;
   }
 }
-async function setVerdict(btn) {
+async function setVerdict(btn, reason) {
   const id = btn.dataset.id;
   const pressed = btn.getAttribute('aria-pressed') === 'true';
-  const v = pressed ? 'unchecked' : btn.dataset.v; // clicking the chosen verdict again resets it
+  const v = reason ? 'false_alarm' : pressed ? 'unchecked' : btn.dataset.v; // clicking the chosen verdict again resets it
   const box = btn.closest('.al-review');
+  if (v === 'false_alarm' && !reason) {
+    // a false alarm needs its reason: show the reason buttons first
+    const r = box?.querySelector('.fa-reasons');
+    if (r) { r.hidden = !r.hidden; return; }
+  }
   $$('.js-verdict', box).forEach((b) => { b.disabled = true; });
-  const ok = await saveReview(id, { verdict: v }, box?.querySelector('.note-state'));
+  const ok = await saveReview(id, reason ? { verdict: v, reason } : { verdict: v }, box?.querySelector('.note-state'));
   if (!ok) $$('.js-verdict', box).forEach((b) => { b.disabled = false; });
 }
 function saveNote(inp) {
@@ -2894,6 +2908,8 @@ function bindStatic() {
     if (ack) { e.stopPropagation(); ackAlert(ack.dataset.id, ack); return; }
     const verdict = e.target.closest('.js-verdict');
     if (verdict) { e.stopPropagation(); setVerdict(verdict); return; }
+    const reason = e.target.closest('.js-fareason');
+    if (reason) { e.stopPropagation(); setVerdict(reason, reason.dataset.r); return; }
     const open = e.target.closest('[data-open]');
     if (open) { openVehicle(open.dataset.open); return; }
     const closeBtn = e.target.closest('[data-close]');

@@ -285,6 +285,7 @@ export function createHandler({ cfg, engine, poller, notifier, hub, ledger, look
       throw new HttpError(400, 'bad path');
     }
 
+    let who = 'password'; // who gives a verdict: the admin web user, else the shared password
     if (auth) {
       if (m === 'POST' && p === '/api/login') {
         const body = await readJson(req, 4096);
@@ -309,6 +310,7 @@ export function createHandler({ cfg, engine, poller, notifier, hub, ledger, look
         if (access) session.readOnly = access.readOnly;
       }
       if (session.readOnly && m !== 'GET' && m !== 'HEAD') throw new HttpError(403, 'Нягтлан зөвхөн харах эрхтэй');
+      if (session.userId) who = String(session.userId);
     }
 
     if (m === 'GET' && p === '/api/meta') {
@@ -400,7 +402,7 @@ export function createHandler({ cfg, engine, poller, notifier, hub, ledger, look
         return send(res, 200, view);
       }
       if (m === 'PUT' && seg[2] === 'review' && seg.length === 3) {
-        const view = engine.reviewAlert(id, await readJson(req, 16 * 1024));
+        const view = engine.reviewAlert(id, await readJson(req, 16 * 1024), who);
         if (!view) throw new HttpError(404, 'Анхааруулга олдсонгүй');
         return send(res, 200, view);
       }
