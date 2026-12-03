@@ -688,6 +688,8 @@ body[data-view="map"]:has(.banners:not(:empty)) .map-layout { height: calc(100dv
 .verdict-seg button.v-confirmed[aria-pressed="true"] { background: var(--crit-bg); color: var(--crit-ink); outline: 1px solid currentColor; outline-offset: -1px; }
 .verdict-seg button.v-false_alarm[aria-pressed="true"] { background: var(--good-bg); color: var(--good-ink); outline: 1px solid currentColor; outline-offset: -1px; }
 .verdict-seg button.v-unchecked { color: var(--ink-3); font-weight: 500; }
+.verdict-seg button.v-moved[aria-pressed="true"] { background: var(--warn-bg); color: var(--warn-ink); outline: 1px solid currentColor; outline-offset: -1px; }
+.fa-reasons { margin-top: 4px; }
 .verdict-seg button:disabled { opacity: .55; cursor: default; }
 .al-note-wrap { flex: 1 1 220px; min-width: 0; max-width: 460px; display: flex; }
 .al-review input.al-note { flex: 1; min-width: 0; height: 28px; font-size: 12.5px; padding: 0 8px; background: var(--surface-2); }
@@ -698,6 +700,7 @@ body[data-view="map"]:has(.banners:not(:empty)) .map-layout { height: calc(100dv
 .note-state.err { color: var(--crit-ink); }
 .tag.verdict.v-confirmed { background: transparent; border: 1px solid currentColor; color: var(--crit-ink); }
 .tag.verdict.v-false_alarm { background: var(--good-bg); color: var(--good-ink); }
+.tag.verdict.v-moved { background: transparent; border: 1px solid currentColor; color: var(--warn-ink); }
 .acked-mark { display: inline-flex; align-items: center; gap: 4px; color: var(--ink-3); font-size: 12px; }
 .acked-mark .ic { width: 15px; height: 15px; color: var(--good); }
 .more-row { display: flex; justify-content: center; }

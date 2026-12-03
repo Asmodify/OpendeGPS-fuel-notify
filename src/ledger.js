@@ -31,7 +31,7 @@ export const LOCKED_MESSAGE = 'Excel файл нээлттэй байна — х
 // write errors that waiting does not fix (xlsx.js codes, and fs errors creating the file)
 const BLOCKED_CODES = new Set(['READONLY', 'NOACCESS', 'EACCES', 'EPERM', 'EROFS']);
 
-const VERDICT_LABEL = { unchecked: 'Шалгаагүй', confirmed: 'Хулгай батлагдсан', false_alarm: 'Худал дохио' };
+const VERDICT_LABEL = { unchecked: 'Шалгаагүй', confirmed: 'Хулгай батлагдсан', false_alarm: 'Худал дохио', moved: 'Шилжүүлсэн' };
 const CANCELLED = 'Цуцлагдсан — түвшин буцаж сэргэсэн';
 const DT = 'yyyy-mm-dd hh:mm';
 const L1 = '#,##0.0';
@@ -85,7 +85,7 @@ export function isCancelledDrain(row) {
  * Litres: fuelEventLitres(row, mv, cal).
  */
 export function ledgerEntry(row) {
-  const verdict = row.verdict === 'confirmed' || row.verdict === 'false_alarm' ? row.verdict : 'unchecked';
+  const verdict = row.verdict === 'confirmed' || row.verdict === 'false_alarm' || row.verdict === 'moved' ? row.verdict : 'unchecked';
   if (row.type !== 'fuel_drain') return { cancelled: false, verdict, counted: true, mv: num(row.amount_mv) };
   if (isPendingDrain(row)) return { cancelled: false, pending: true, verdict, counted: verdict === 'confirmed', mv: num(row.amount_mv) };
   const cancelled = isCancelledDrain(row);
@@ -603,7 +603,7 @@ export function buildLedger({ alerts = [], vehicles = [], calibrations = {}, tzO
     thefts.push([
       start, row.t, name, group, cancelled && verdict !== 'confirmed' ? null : L, litres(fromMv), litres(toMv), situationMn(row),
       row.from_t !== null && row.from_t !== undefined ? Math.max(0, Math.round((row.t - row.from_t) / MIN)) : null,
-      mapLink(row.lat, row.lng), VERDICT_LABEL[verdict] || VERDICT_LABEL.unchecked, row.note || null,
+      mapLink(row.lat, row.lng), `${VERDICT_LABEL[verdict] || VERDICT_LABEL.unchecked}${verdict !== 'unchecked' && row.reviewed_by === 'officer' ? ' (Автомат шалгалт)' : ''}`, row.note || null,
       pending ? PENDING : cancelled ? CANCELLED : row.ongoing ? 'Үргэлжилж байна' : 'Хаагдсан', mv === null ? null : Math.round(mv), imei, mnDetail(row.detail) || '', row.id,
     ]);
   }
