@@ -32,6 +32,12 @@ const HOLD_MIN_MS = 20 * MIN; // after a gap in the data, wait at least this lon
 const HOLD_MAX_MS = 2 * HOUR; // ...and at most this long
 const OFFLINE_ALERT_MS = 6 * HOUR; // a silent tracker is alerted after this long (sooner only if the fuel changed)
 const OFFLINE_MOVING_ALERT_MS = 30 * MIN; // ...or after this long when it went quiet while driving (user, 2026-11-30: 30 min; was 2 h)
+// Every truck is shut down at night so the driver can sleep (user, 2026-12-08): a tracker that
+// went quiet while the truck stood with the engine off is a normal night stop, not news. It is
+// alerted only if the silence lasts this long, or if the truck turns up somewhere else afterwards.
+const OFFLINE_PARKED_OFF_ALERT_MS = 24 * HOUR;
+const QUIET_MOVE_CHECK_MS = 60 * MIN; // after a quiet stop ends, wait this long for the backlog before the moved-unseen check
+const QUIET_MOVE_KM = 3; // first report after the silence this far from where it went quiet = it moved unseen
 const OUTAGE_LEVEL_MS = 3 * HOUR; // a trusted level this old at most stands for the level when it went quiet
 
 /** Alert types the backend itself can produce, plus fallbacks for the detector's types. */
@@ -593,7 +599,7 @@ export class Engine {
         rec.outage = wasOnline && i.lastSeen ? this.outageStart(rec) : null;
       }
       const o = rec.outage;
-      const due = o?.moving ? OFFLINE_MOVING_ALERT_MS : OFFLINE_ALERT_MS;
+      const due = o?.moving ? OFFLINE_MOVING_ALERT_MS : o?.engineOff ? OFFLINE_PARKED_OFF_ALERT_MS : OFFLINE_ALERT_MS;
       if (o && !o.alerted && now - o.from >= due) {
         o.alerted = true;
         const moving = (i.speed ?? 0) >= 3;
@@ -604,7 +610,7 @@ export class Engine {
           lat: i.lat, lng: i.lng, ongoing: true,
           title: 'Tracker stopped reporting',
           detail: `No data for ${fmtDuration(now - o.from)} (last report ${fmtLocal(o.from, tz)}, ` +
-            `${moving ? `moving at ${Math.round(i.speed)} km/h` : 'stopped'}). Possible causes: no mobile coverage, tracker unplugged or powered off.`,
+            `${moving ? `moving at ${Math.round(i.speed)} km/h` : o.engineOff ? 'parked with the engine off' : 'stopped'}). Possible causes: no mobile coverage, tracker unplugged or powered off.`,
         }, mode);
       }
       rec.offline = true;
@@ -632,8 +638,17 @@ export class Engine {
             }, true);
           }
         } else if (rec.outage) {
+          // a silence that was never alerted (short, or a night stop with the engine off):
+          // nothing is said unless the fuel changed across it
           this.checkOutageFuel(rec, rec.outage);
+          // a quiet stop: once the backlog has had time to arrive, check it did not drive off unseen
+          if (rec.outage.engineOff) rec.quietCheck = { ...rec.outage, back: i.lastSeen };
         }
+      }
+      if (rec.quietCheck && now - rec.quietCheck.back >= QUIET_MOVE_CHECK_MS) {
+        const q = rec.quietCheck;
+        rec.quietCheck = null;
+        this.checkQuietMove(rec, q);
       }
       rec.offline = false;
       rec.offlineFrom = null;
@@ -666,6 +681,31 @@ export class Engine {
     }
   }
 
+  /** A night stop (engine off) whose silence was not alerted: the first report stored after it
+   *  should be where the truck went quiet. If it is somewhere else, the truck was driven while
+   *  the tracker sent nothing (unplugged or switched off): that is alerted. */
+  checkQuietMove(rec, q) {
+    if (![q.lat, q.lng].every(Number.isFinite)) return;
+    let first = null;
+    try {
+      first = this.db.samplesRange(rec.imei, q.from + 1, q.back).find((r) => Number.isFinite(r.lat) && Number.isFinite(r.lng) && !(r.lat === 0 && r.lng === 0));
+    } catch (e) {
+      log('warn', `${rec.v.name}: quiet stop check failed:`, e);
+      return;
+    }
+    if (!first) return;
+    const km = haversineM(q.lat, q.lng, first.lat, first.lng) / 1000;
+    if (km < QUIET_MOVE_KM) return;
+    const tz = this.cfg.timezone;
+    this.raiseAlert({
+      imei: rec.imei, name: rec.v.name, type: 'offline', severity: 'critical', t: first.t, fromT: q.from,
+      lat: first.lat, lng: first.lng, key: `${rec.imei}:offline_moved:${q.from}`,
+      title: 'Truck moved while tracker was off',
+      detail: `Parked with the engine off at ${fmtLocal(q.from, tz)}, no data until ${fmtLocal(first.t, tz)} (${fmtDuration(first.t - q.from)}), ` +
+        `then about ${Math.round(km)} km away. The truck was driven while the tracker sent nothing (unplugged or switched off).`,
+    }, 'live');
+  }
+
   /** The vehicle's state when it went quiet: last report, position and the fuel level then. */
   outageStart(rec) {
     const i = rec.info;
@@ -679,7 +719,12 @@ export class Engine {
       else if (Number.isFinite(i.fuelRaw) && i.fuelRaw >= minMv) mv = i.fuelRaw;
     }
     // driving when it went quiet: alerted sooner (a tracker on a moving truck reports every few seconds)
-    return { from: i.lastSeen, mv, lat: i.lat ?? null, lng: i.lng ?? null, moving: (i.speed ?? 0) >= 3, alerted: false };
+    const moving = (i.speed ?? 0) >= 3;
+    // standing with the engine off (ignition 0, or the power below charging level - which also
+    // covers the battery switch cut): the driver's night stop. Unknown ignition and power count
+    // as engine on, so such a silence is alerted as before.
+    const engineOff = !moving && (i.ign === 0 || (Number.isFinite(i.pwr) && !this.engineOnPower(i.pwr, this.detState(rec)?.runV)));
+    return { from: i.lastSeen, mv, lat: i.lat ?? null, lng: i.lng ?? null, moving, engineOff, alerted: false };
   }
 
   /** The fuel level across a silence that just ended: before / after, the change and how much
