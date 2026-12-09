@@ -12,6 +12,7 @@ import { mnTitle, mnDetail, mnAlertTypes } from './mn.js';
 import { secondOpinion, opinionText, withoutOpinion, meterLine, officerOn, OFFICER_MONTHLY_MAX, OFFICER_VERDICT_MIN } from './officer.js';
 import { odoStepOk, motionStatsOf, sliceByTime } from './motion.js';
 import { routeOf } from './tracks.js';
+import { RouteGroups } from './routegroups.js';
 import {
   RECEIPTS_KEY, RECEIPTS_MAX, MISSING_MIN_L, MISSING_MIN_PCT, parseReceiptText, receiptId, refuelsFromRows, matchReceipts, receiptTotals, localMs,
 } from './receipts.js';
@@ -105,6 +106,12 @@ export class Engine {
     this.notifier = null; // set by server.js
     this.ledger = null; // Excel fuel ledger (set by main.js): told about refuel / fuel_drain changes
     this.recs = new Map(); // imei -> vehicle record
+    // the staff's route groups (<DATA_DIR>/route-groups.json), shown in place of the GPS provider's
+    this.routeGroups = new RouteGroups(cfg.dataDir, (g) => {
+      if (g.error) log('warn', `Route groups: ${g.error} (showing the GPS server's groups)`);
+      else if (g.trucks) log('info', `Route groups: ${g.trucks} trucks in ${g.groups} groups from ${g.file}`);
+      else log('info', "Route groups: no list (showing the GPS server's groups)");
+    });
     this.DetectorClass = null;
     this.detectorError = null;
     this.alertTypes = mnAlertTypes(BACKEND_ALERT_TYPES);
@@ -159,7 +166,7 @@ export class Engine {
     for (const row of this.db.loadVehicles()) {
       const rec = this.addRec(row.imei, {
         name: row.name ?? row.imei,
-        group: row.group_name ?? null,
+        group: this.routeGroups.groupOf(row.name ?? row.imei, row.group_name ?? null), // the staff's list when there is one
         device: row.device ?? null,
         plate: row.plate ?? null,
         sim: row.sim ?? null,
@@ -498,7 +505,8 @@ export class Engine {
       const p = isPlainObject(o.params) ? o.params : {};
       const info = {
         name: String(o.name ?? imei),
-        group: o.group_name === undefined || o.group_name === '' ? null : o.group_name,
+        // the staff's own route list (routegroups.js) when it is in place, else the provider's group
+        group: this.routeGroups.groupOf(o.name ?? imei, o.group_name ?? null),
         device: o.device ?? null,
         plate: o.plate_number || null,
         sim: o.sim_number || null,
