@@ -58,6 +58,14 @@ const NO_TRACKER_KEY = 'opentee.receiptsNoTracker'; // receipts for vehicles wit
 // a driver may upload the receipt hours after filling up: the receipt is matched to a refuel on
 // the day it was uploaded or the day before (from 18 h before the upload)
 const UPLOAD_LATE_MS = 18 * 3600 * 1000;
+// Receipts entered with a date in the past (a station's monthly list loaded by SQL, an office
+// entry days late) sit behind the forward-only cursor and were never seen. Once a day the feed is
+// read again from RESCAN_DAYS back; receipts found that way are checked and alerted here but their
+// result is not sent back (the import already carries its own check). 2026-12-14.
+const RESCAN_KEY = 'opentee.receiptRescanAt';
+const RESCAN_EVERY_MS = 24 * 3600 * 1000;
+const RESCAN_DAYS = 75;
+const ZERO_UUID = '00000000-0000-0000-0000-000000000000';
 
 /** Warner alert type -> Open Tee fuel event type. Every alert type the warner raises is sent. */
 const TYPE_MAP = {
@@ -413,10 +421,35 @@ export class OpenTeeLink {
 
   /** Fetches receipts changed since the last time and adds / updates them in the list. */
   async pullReceipts(now = Date.now()) {
+    let changed = await this.readReceiptFeed(now, null);
+    // once a day: the receipts dated in the past that the cursor walked past
+    const last = Number(this.store.getMeta(RESCAN_KEY)) || 0;
+    if (now - last >= RESCAN_EVERY_MS) {
+      const from = `${new Date(now - RESCAN_DAYS * 24 * 3600 * 1000).toISOString().slice(0, 19)}Z|${ZERO_UUID}`;
+      if (await this.readReceiptFeed(now, from)) changed = true;
+      this.store.setMeta(RESCAN_KEY, String(now));
+    }
+    if (changed) {
+      this.engine.ledger?.touch('Open Tee receipts');
+      try {
+        this.engine.checkReceipts(now);
+      } catch (e) {
+        log('error', 'Checking the Open Tee receipts failed:', e);
+      }
+    }
+  }
+
+  /**
+   * Reads the receipt feed and adds / updates receipts in the list. `rescanFrom` null: from the
+   * saved cursor, which moves on. Else a cursor of its own (the daily re-read): only receipts not
+   * in the list yet are added, marked `backfill` (checked here, the result not sent back).
+   * Returns whether the list changed.
+   */
+  async readReceiptFeed(now, rescanFrom) {
     let changed = false;
     const noTracker = new Set(this.metaJson(NO_TRACKER_KEY, []));
+    let cursor = rescanFrom ?? (this.store.getMeta(RECEIPT_CURSOR_KEY) || '');
     for (;;) {
-      const cursor = this.store.getMeta(RECEIPT_CURSOR_KEY) || '';
       const body = await this.request('GET', `${RECEIPTS_PATH}?cursor=${encodeURIComponent(cursor)}&limit=500`);
       const list = Array.isArray(body?.receipts) ? body.receipts : [];
       if (list.length) {
@@ -425,8 +458,12 @@ export class OpenTeeLink {
         for (const x of list) {
           const r = toWarnerReceipt(x, this.engine, this.tzMin(), now);
           if (!r) {
-            if (x?.id) noTracker.add(String(x.id));
+            if (x?.id && !rescanFrom) noTracker.add(String(x.id));
             continue;
+          }
+          if (rescanFrom) {
+            if (byId.has(r.id)) continue; // the re-read only adds what the cursor missed
+            r.backfill = true;
           }
           noTracker.delete(r.entryId);
           const old = byId.get(r.id);
@@ -440,18 +477,14 @@ export class OpenTeeLink {
         }
         if (changed) this.engine.db.setSetting(RECEIPTS_KEY, stored.slice(-RECEIPTS_MAX));
       }
-      if (body?.cursor) this.store.setMeta(RECEIPT_CURSOR_KEY, String(body.cursor));
+      if (body?.cursor && body.cursor !== cursor) {
+        cursor = String(body.cursor);
+        if (!rescanFrom) this.store.setMeta(RECEIPT_CURSOR_KEY, cursor);
+      } else if (body?.more) break; // a cursor that does not move: stop rather than loop
       if (!body?.more) break;
     }
-    this.store.setMeta(NO_TRACKER_KEY, JSON.stringify([...noTracker].slice(-2000)));
-    if (changed) {
-      this.engine.ledger?.touch('Open Tee receipts');
-      try {
-        this.engine.checkReceipts(now);
-      } catch (e) {
-        log('error', 'Checking the Open Tee receipts failed:', e);
-      }
-    }
+    if (!rescanFrom) this.store.setMeta(NO_TRACKER_KEY, JSON.stringify([...noTracker].slice(-2000)));
+    return changed;
   }
 
   /** Sends the check of every Open Tee receipt whose result changed. */
@@ -459,7 +492,7 @@ export class OpenTeeLink {
     const sentHashes = this.metaJson(CHECKS_KEY, {});
     const checks = [];
     for (const r of this.engine.receiptResults(now)) {
-      if (!r.entryId) continue;
+      if (!r.entryId || r.backfill) continue; // a re-read import keeps its own check
       checks.push(toReceiptCheck(r));
     }
     for (const id of this.metaJson(NO_TRACKER_KEY, [])) checks.push({ id, status: 'nosensor' });

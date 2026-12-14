@@ -70,6 +70,7 @@ export class HttpError extends Error {
 }
 const bad = (msg) => new HttpError(400, msg);
 const AUTOCHECK_KEY = 'autocheck';
+const RECEIPT_OPINION_DAYS = 50; // receipt shortfalls the officer looks at (a station's list may come a month late)
 const AUTOCHECK_CATCHUP_DAYS = 7;
 
 function hashStr(s) {
@@ -1337,6 +1338,8 @@ export class Engine {
     const fmt = (x) => `${Math.round(x)} L`;
     for (const r of this.receiptResults(now)) {
       try {
+        // a receipt dated more than 3 days back (a late import): saved, not notified
+        const rMode = mode === 'live' && localMs(r.dateTo || r.date, null, this.tzOffsetMin) < now - 3 * DAY ? 'backfill' : mode;
         const when = `${r.date}${r.time ? ` ${r.time}` : ''}`;
         const base = { imei: r.imei, name: this.recs.get(r.imei)?.v.name ?? r.vehicle, type: 'receipt_mismatch', key: `receipt:${r.id}`, receiptId: r.id, receiptL: r.litres };
         if (r.status === 'short') {
@@ -1349,14 +1352,14 @@ export class Engine {
             detail: `Fuel receipt for ${fmt(r.litres)} (${when}), but the tank rose only ${fmt(f.wentIn)}` +
               `${f.before !== null && f.after !== null ? ` (${fmt(f.before)} → ${fmt(f.after)})` : ''} at ${fmtLocal(f.fromT, tz)}: ${fmt(r.missing)} missing.` +
               `${r.nofit ? ` The receipt does not even fit: the tank had room for only ${fmt(r.room)}.` : ''}`,
-          }, mode);
+          }, rMode);
           if (mode === 'live') this.fillReceiptAlert(base.key, { wentInL: f.wentIn, missingL: r.missing, roomL: r.room, beforeL: f.before, afterL: f.after, receiptDate: when, nofit: !!r.nofit });
         } else if (r.status === 'norefuel') {
           this.raiseAlert({
             ...base, severity: 'warning', t: localMs(r.date, r.time, this.tzOffsetMin), fromT: null,
             title: `Receipt ${fmt(r.litres)}, no refuel recorded`,
             detail: `Fuel receipt for ${fmt(r.litres)} (${when}), but the fuel sensor shows no refuel ${r.time ? 'around that time' : 'that day'}.`,
-          }, mode);
+          }, rMode);
         }
       } catch (e) {
         log('error', 'Checking a fuel receipt failed:', e);
@@ -1956,6 +1959,14 @@ export class Engine {
       if (row.type === 'fuel_drain' && (isPendingDrain(row) || row.ongoing || row.severity === 'info' || row.t > now - 3 * HOUR)) continue;
       ids.push(row.id);
     }
+    // receipts the tank does not account for (2026-12-14: they never got an opinion): those of the
+    // last RECEIPT_OPINION_DAYS days, also late imports dated in the past
+    for (const row of this.db.queryAlerts({ types: ['receipt_mismatch'], since: now - RECEIPT_OPINION_DAYS * DAY, limit: 1000 })) {
+      if (row.verdict || this.officerAsked?.has(row.id) || ids.includes(row.id)) continue;
+      const x = parseExtra(row.extra) || {};
+      if (x.officer) continue; // judged already
+      ids.push(row.id);
+    }
     if (ids.length) {
       this.officerChain = (this.officerChain || Promise.resolve())
         .then(() => this.secondOpinions(ids))
@@ -2133,8 +2144,10 @@ export class Engine {
       this.officerAsked.add(id); // asked once per alert (until a restart), even if the call fails
       const imei = row.imei;
       const cal = this.vehicleCal(imei);
-      const from = (row.from_t ?? row.fromT ?? row.t) - 12 * HOUR;
-      const to = row.t + 6 * HOUR;
+      // a receipt: the whole day around it (a receipt with no refuel is dated at the start of its day)
+      const isReceipt = row.type === 'receipt_mismatch';
+      const from = (row.from_t ?? row.fromT ?? row.t) - (isReceipt ? 24 : 12) * HOUR;
+      const to = row.t + (isReceipt ? 36 : 6) * HOUR;
       const rows = this.db.samplesRange(imei, from, to);
       const days = new Set([from, row.t, to].map((t) => new Date(t + this.tzOffsetMin * MIN).toISOString().slice(0, 10)));
       const receipts = this.receiptResultsCached().filter((r) => r.imei === imei && days.has(r.date))
@@ -2151,6 +2164,7 @@ export class Engine {
       }
       const lostL = row.type === 'fuel_drain'
         ? (meter && CONFIRMS.has(meter.verdict) && meter.unit === 'L' && Number.isFinite(meter.lost) ? meter.lost : null)
+        : isReceipt ? (num(x.missingL) ?? num(x.receiptL) ?? null)
         : x.lostL ?? null;
       const o = await (this.secondOpinionFn || secondOpinion)({
         name: this.recs.get(imei)?.v.name ?? imei, title: mnTitle(row.title), detail: withoutOpinion(mnDetail(row.detail)), rule: x.rule ?? row.type, lostL,
@@ -2168,7 +2182,9 @@ export class Engine {
       let marked = '';
       // it never clears what the meter shows: a false alarm only where the meter itself says no
       // fuel was lost (a refuel, a dip that came back, no fall, a sensor fault)
-      const mayClear = row.type === 'fuel_drain' ? !!meter && METER_NO_LOSS.has(meter.verdict) : !(Number(x.lostL) > 0);
+      // a receipt short: the officer may confirm it, never clear it (a wrong date or plate is for a
+      // person to find with the station's slip)
+      const mayClear = row.type === 'fuel_drain' ? !!meter && METER_NO_LOSS.has(meter.verdict) : isReceipt ? false : !(Number(x.lostL) > 0);
       if ((o.verdict === 'confirmed' || (o.verdict === 'false_alarm' && mayClear)) && o.confidence >= OFFICER_VERDICT_MIN) {
         const cur = this.db.getAlert(id);
         if (cur && !cur.verdict) {
