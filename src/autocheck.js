@@ -3,10 +3,10 @@
 // see on its own. Plain rules, no outside service, nothing hidden: a case that may be harmless
 // still shows, with a tag, and a person decides.
 //
-//   gap        13  the level after a GPS silence of 2 h or more is lower than the most the truck
-//                  could have burnt in it (meter.js burn ceilings: 100 L/h when it turned up
-//                  elsewhere, 6 L/h idling, 0 with the engine off). The live detector drops its
-//                  levels across such a silence, so unplugging the tracker hid a drain.
+//   gap        13  the level after a GPS silence of 45 min or more is lower than the truck's own
+//                  norm allows for the km it covered (odometer, else 1.3 x the straight line) plus
+//                  at most 3 idle hours, x 1.25. (Until 2026-12-03 a silence after which the truck
+//                  turned up 1 km away was allowed 100 L an hour: 311 L over 124 km in 3 h passed.)
 //   room        1  a receipt bigger than the free room in the tank at that time
 //   sensor     15  the fuel sensor gave no valid reading on most of a day's driving, 2 days or
 //                  more running: the days, the km and the receipt litres of that time
@@ -17,6 +17,10 @@
 //                  fair figure): a softer "higher than its norm" case with the litres over it
 //   transfer   11  one truck's level fell while another's rose, at the same place and time
 //   afterfill  21  a drop within 2 h after a refuel (fuel filled, then taken off into cans)
+//   sensor     15+ a dead or stuck sensor (flat while driving 100 km+): receipts against the km
+//                  (receipt litres beyond km x norm and a full tank are litres to explain)
+//   nightly    25  the tracker goes silent at night and the tank is lower each morning: 2 nights
+//                  or more in a week, 25 L or more in all (a slow siphon under 25 L a night)
 //
 // No "heating" tag: a drop is a drop (the user, 2026-11-05: winter, the sun does not swell the
 // fuel; a cold night's shrink is already allowed for by meter.js THERMAL).
@@ -29,7 +33,17 @@ import { litersAt } from './ledger.js';
 const MIN = 60e3;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
-export const GAP_MIN_MS = 2 * HOUR; // the live detector compares levels across shorter silences
+export const GAP_MIN_MS = 45 * MIN; // (was 2 h: drops in 1-2 h silences slipped past both checks)
+const GAP_MIN_L = 25; // the smallest unexplained fall across a silence worth a case
+const GAP_IDLE_MAX_H = 3; // idle hours a silence may be allowed for at most (engine state unknown)
+const GAP_DRIVE_KMH = 50;
+const WIND = 1.3; // road km per straight-line km when no odometer covers the silence
+export const FALLBACK_PER_KM = 0.9; // L/km while a truck has no learned norm (long route ~0.8)
+const OVER_NORM = 1.25; // what a truck may burn over its own norm before the litres are a case
+const STUCK_MIN_KM = 100; // a day this far with a flat level = a stuck sensor
+const NIGHT_MIN_L = 8; // a night's fall beyond its allowance that counts towards rule 25
+const NIGHT_SUM_L = 25;
+const NIGHT_GAP_MS = 3 * HOUR;
 const SETTLE = 10 * MIN;
 const MOVE_KMH = 3;
 const SENSOR_BAD_SHARE = 0.5; // half or more of the readings while driving had no valid level
@@ -95,26 +109,75 @@ function settled(rows, th) {
 const hasTable = (cal) => !!(cal && (cal.tankLiters || (Array.isArray(cal.table) && cal.table.length >= 2)));
 
 // ------------------------------------------------------------------ 13: lower level after a GPS gap
-/** GPS silences of GAP_MIN_MS or more inside [from, to) and the meter's word on each. rows cover
- *  from - 7 h .. to + 7 h. A case only where the meter (meter.js, settled readings, burn ceiling)
- *  shows a drop. */
-export function gapCases({ rows, from, to, cal, th }) {
+/** The level at rest next to `edge` (dir -1 before, +1 after): median of the nearest settled
+ *  readings within 6 h, or null. */
+function levelAt(st, edge, dir, cal) {
+  const xs = st.filter((s) => (dir < 0 ? s.t <= edge && s.t >= edge - 6 * HOUR : s.t >= edge && s.t <= edge + 6 * HOUR));
+  const pick = dir < 0 ? xs.slice(-5) : xs.slice(0, 5);
+  return pick.length >= 2 ? { t: pick[dir < 0 ? pick.length - 1 : 0].t, v: litersAt(median(pick.map((s) => s.f)), cal) } : null;
+}
+/** Hours standing with the engine on between consecutive readings (silences over 15 min skipped). */
+function idleHours(rows) {
+  let ms = 0;
+  for (let i = 1; i < rows.length; i++) {
+    const p = rows[i - 1];
+    const dt = rows[i].t - p.t;
+    if (dt > 15 * MIN || (p.spd ?? 0) >= MOVE_KMH) continue;
+    if (Number.isFinite(p.pwr) && p.pwr >= (p.pwr > 18000 ? 26400 : 13300)) ms += dt;
+  }
+  return ms / HOUR;
+}
+/** Km covered across one silence: the odometer when it reads sanely, else the straight line x
+ *  WIND, else 0. */
+export function silenceKm(p, s) {
+  const dt = s.t - p.t;
+  if (Number.isFinite(p.odo) && Number.isFinite(s.odo)) {
+    const d = s.odo - p.odo;
+    if (d >= 0 && d <= (dt / 1000) * 70 + 2000) return d / 1000;
+  }
+  return pos(p) && pos(s) ? (distM(p, s) / 1000) * WIND : 0;
+}
+/** What a truck may burn: its own norm (litres a km, litres an idle hour), else the fallback. */
+export const burnRate = (norm) => ({ perKm: Math.min(norm?.perKm ?? FALLBACK_PER_KM, 3), perIdleH: norm?.perIdleH ?? BURN.idle });
+
+/** GPS silences of GAP_MIN_MS or more inside [from, to): the level at rest before and after,
+ *  against the truck's own norm for the km it covered (seen + silent) and the idle hours (seen,
+ *  plus at most GAP_IDLE_MAX_H of the silence), x OVER_NORM, plus the thermal allowance. rows
+ *  cover from - 7 h .. to + 7 h. */
+export function gapCases({ rows, from, to, cal, th, norm = null }) {
   if (!hasTable(cal)) return [];
   const out = [];
+  const st = settled(rows, th);
+  const rate = burnRate(norm);
+  const tank = cal?.tankLiters || 600;
   for (let i = 1; i < rows.length; i++) {
     const p = rows[i - 1];
     const s = rows[i];
     if (s.t - p.t < GAP_MIN_MS || p.t < from || p.t >= to) continue;
-    const m = meterCheck({ kind: 'parked', rows, t0: p.t, t: s.t, amountL: null, cal, th });
-    if (m.verdict !== 'drop' || !(m.lost > 0)) continue;
+    const before = levelAt(st, p.t, -1, cal);
+    const after = levelAt(st, s.t, 1, cal);
+    if (!before || !after) continue;
+    const fell = before.v - after.v;
+    if (!(fell >= GAP_MIN_L)) continue;
+    const seen = rows.filter((r) => (r.t >= before.t && r.t <= p.t) || (r.t >= s.t && r.t <= after.t));
+    const seenKm = kmOf(rows.filter((r) => r.t >= before.t && r.t <= p.t)) + kmOf(rows.filter((r) => r.t >= s.t && r.t <= after.t));
+    const gapKm = silenceKm(p, s);
+    const gapH = (s.t - p.t) / HOUR;
+    const silentIdleH = Math.min(GAP_IDLE_MAX_H, Math.max(0, gapH - gapKm / GAP_DRIVE_KMH));
+    const idleH = idleHours(seen) + silentIdleH;
+    const km = seenKm + gapKm;
+    const allow = OVER_NORM * (rate.perKm * km + rate.perIdleH * idleH) + Math.max(before.v * 0.025, tank * 0.01);
+    const lost = fell - allow;
+    if (!(lost >= GAP_MIN_L)) continue;
     const moved = pos(p) && pos(s) ? distM(p, s) : null;
     out.push({
-      rule: 'gap', severity: 'critical', fromT: p.t, t: s.t, lostL: round1(m.lost),
+      rule: 'gap', severity: 'critical', fromT: p.t, t: s.t, lostL: round1(lost),
       lat: s.lat ?? p.lat, lng: s.lng ?? p.lng,
       title: 'GPS тасарсны дараа түлш дутуу',
       detail: `GPS ${fmtDur(s.t - p.t)} мэдээлэлгүй байсан${moved !== null ? (moved >= 1000 ? `, тэр хооронд ${round1(moved / 1000)} км өөр газар очсон` : ', тэр хооронд хөдлөөгүй') : ''}. ` +
-        `Түвшин ${round1(m.before.v)} л → ${round1(m.after.v)} л. Шатаж болох дээд хэмжээ ${round1(m.burn?.total ?? 0)} л-ийг хассаны дараа ${round1(m.lost)} л дутуу.`,
-      facts: { gapMs: s.t - p.t, movedM: moved === null ? null : Math.round(moved), before: m.before, after: m.after, burn: m.burn ?? null },
+        `Түвшин ${round1(before.v)} л → ${round1(after.v)} л (${round1(fell)} л буурсан). ` +
+        `${round1(km)} км, сул ажиллагаа ${round1(idleH)} ц: машины норм (${round1(rate.perKm * 100)} л/100км, ${round1(rate.perIdleH)} л/ц) × 1.25-аар ${round1(allow)} л хүртэл шатна. ${round1(lost)} л тайлбаргүй.`,
+      facts: { gapMs: s.t - p.t, movedM: moved === null ? null : Math.round(moved), km: round1(km), gapKm: round1(gapKm), idleH: round1(idleH), before, after, allow: round1(allow), norm },
     });
   }
   return out;
@@ -138,15 +201,23 @@ export function roomCases({ receipts, tankLiters }) {
 // ------------------------------------------------------------------ 15: sensor dead for days
 /** One day's sensor state: { km, drivingReadings, badShare, bad } (bad = most of the driving had
  *  no valid reading, and the truck drove SENSOR_MIN_KM or more). */
-export function sensorDay({ rows, th }) {
+export function sensorDay({ rows, th, cal = null }) {
   const valid = validOf(th);
   const driving = rows.filter((s) => (s.spd ?? 0) >= MOVE_KMH);
   const km = kmOf(rows);
   const badShare = driving.length ? driving.filter((s) => !valid(s)).length / driving.length : 0;
-  return { km: round1(km), drivingReadings: driving.length, badShare: round1(badShare * 100) / 100, bad: driving.length >= 20 && km >= SENSOR_MIN_KM && badShare >= SENSOR_BAD_SHARE };
+  // stuck: valid readings that do not move while the truck drives a long way (a float jammed or
+  // a probe wired to a fixed voltage: 2076УЕУ sat on 22 L for a month)
+  const vals = driving.filter(valid).map((s) => s.f);
+  const range = vals.length ? Math.max(...vals) - Math.min(...vals) : null;
+  const tankMv = hasTable(cal) ? null : 10000;
+  const flat = vals.length >= 20 && km >= STUCK_MIN_KM && range !== null &&
+    (tankMv ? range <= tankMv * 0.01 : litersAt(Math.max(...vals), cal) - litersAt(Math.min(...vals), cal) <= Math.max(5, (cal?.tankLiters || 600) * 0.01));
+  const dead = driving.length >= 20 && km >= SENSOR_MIN_KM && badShare >= SENSOR_BAD_SHARE;
+  return { km: round1(km), drivingReadings: driving.length, badShare: round1(badShare * 100) / 100, bad: dead || flat, stuck: flat && !dead };
 }
 /** days: [{ day, km, bad }] oldest first, ending with the day checked; receipts of the truck. */
-export function sensorCase({ days, receipts }) {
+export function sensorCase({ days, receipts, norm = null, tankLiters = null }) {
   let n = 0;
   for (let i = days.length - 1; i >= 0 && days[i].bad; i--) n++;
   if (n < 2) return null;
@@ -156,12 +227,19 @@ export function sensorCase({ days, receipts }) {
   const km = round1(streak.reduce((a, d) => a + (d.km || 0), 0));
   const rs = receipts.filter((r) => r.date >= first && r.date <= last);
   const litres = round1(rs.reduce((a, r) => a + (r.litres || 0), 0));
+  // receipts against the km: what the km could burn (own norm x 1.25), plus one full tank that
+  // may still be in it, is all the receipts can explain
+  const rate = burnRate(norm);
+  const expected = round1(km * rate.perKm);
+  const excess = round1(litres - OVER_NORM * km * rate.perKm - (tankLiters || 600));
+  const stuck = streak.some((d) => d.stuck);
   return {
-    rule: 'sensor', severity: 'critical', key: `sensor:${first}`, lostL: null,
-    title: 'Түлшний мэдрэгч олон хоног заагаагүй',
-    detail: `${first} - ${last}: ${n} хоног мэдрэгч заагаагүй, тэр хооронд ${km} км явсан. ` +
-      `Энэ хугацааны баримт ${rs.length} ширхэг, нийт ${litres} л. Мэдрэгчгүй үед түлшийг зөвхөн баримт ба км-ээр шалгана.`,
-    facts: { first, last, days: n, km, receipts: rs.length, receiptLitres: litres },
+    rule: 'sensor', severity: 'critical', key: `sensor:${first}`, lostL: excess >= GAP_MIN_L ? excess : null,
+    title: stuck ? 'Түлшний мэдрэгч гацсан (явж байхад заалт хөдлөхгүй)' : 'Түлшний мэдрэгч олон хоног заагаагүй',
+    detail: `${first} - ${last}: ${n} хоног мэдрэгч ${stuck ? 'гацсан' : 'заагаагүй'}, тэр хооронд ${km} км явсан. ` +
+      `Энэ хугацааны баримт ${rs.length} ширхэг, нийт ${litres} л; ${km} км-т нормоор ${expected} л шатна.` +
+      (excess >= GAP_MIN_L ? ` Нормоос × 1.25 болон нэг дүүрэн савнаас ${excess} л илүү баримт: хаашаа орсныг шалгах.` : ' Мэдрэгчгүй үед түлшийг зөвхөн баримт ба км-ээр шалгана.'),
+    facts: { first, last, days: n, km, receipts: rs.length, receiptLitres: litres, expected, excess, stuck },
   };
 }
 
@@ -233,7 +311,10 @@ export function balanceCase({ bal, norm = null, usualPerKm = null, tolL = 0 }) {
   if (!bal) return null;
   const allow = Math.max(BALANCE_MIN_L, tolL);
   const expected = norm ? round1(norm.perKm * bal.km + norm.perIdleH * bal.idleH) : null;
-  const ceiling = norm ? Math.max(bal.ceiling, round1(expected * USUAL_FACTOR + 2 * (norm.spread || 0))) : bal.ceiling;
+  // the truck's own norm x 1.25 (plus twice its daily spread) is the ceiling; until it has one
+  // (7 clean days), the fixed 1.3 L/km. (Until 2026-12-03 the 1.3 L/km stayed the floor even with
+  // a norm, so 100-150 L on a long day passed as burnt.)
+  const ceiling = norm ? round1(expected * USUAL_FACTOR + 2 * (norm.spread || 0)) : bal.ceiling;
   const overCeiling = bal.used - ceiling;
   const base = `Өглөө ${round1(bal.start.v)} л + цэнэглэлт ${bal.refuelsL} л − орой ${round1(bal.end.v)} л = ${bal.used} л зарцуулсан, ${bal.km} км явсан`;
   const normText = norm
@@ -243,14 +324,14 @@ export function balanceCase({ bal, norm = null, usualPerKm = null, tolL = 0 }) {
     return {
       rule: 'balance', severity: 'critical', lostL: round1(overCeiling), fromT: bal.start.t, t: bal.end.t,
       title: 'Өдрийн түлшний тэнцэл зөрсөн',
-      detail: `${base}. Шатаж болох дээд хэмжээ ${round1(ceiling)} л${ceiling > bal.ceiling ? ' (энэ машины нормоор)' : ' (1.3 л/км, сул ажиллагаа 6 л/ц)'}. ${round1(overCeiling)} л тайлбаргүй.` +
+      detail: `${base}. Шатаж болох дээд хэмжээ ${round1(ceiling)} л${norm ? ' (энэ машины норм × 1.25)' : ' (1.3 л/км, сул ажиллагаа 6 л/ц)'}. ${round1(overCeiling)} л тайлбаргүй.` +
         (norm ? ` ${normText} Нормоос ${round1(bal.used - expected)} л их.` : ''),
       facts: { ...bal, ceiling: round1(ceiling), norm, expected, overNorm: norm ? round1(bal.used - expected) : null, usualPerKm },
     };
   }
   if (norm && (bal.km >= 20 || bal.idleH >= 2)) {
     const over = round1(bal.used - expected);
-    if (over >= Math.max(allow, 3 * (norm.spread || 0))) {
+    if (over >= Math.max(allow, 2 * (norm.spread || 0))) {
       return {
         rule: 'balance', severity: 'warning', lostL: null, fromT: bal.start.t, t: bal.end.t,
         title: 'Зарцуулалт нормоос их',
@@ -274,6 +355,43 @@ export function balanceCase({ bal, norm = null, usualPerKm = null, tolL = 0 }) {
     }
   }
   return null;
+}
+
+// ------------------------------------------------------------------ 25: tracker silent every night
+/** The night after `dayStart` (18:00 .. 06:00 local): the longest silence of NIGHT_GAP_MS or
+ *  more that starts in it, and the fall across it beyond the thermal and idle allowance.
+ *  { day, gapH, lostL } or null when the tracker reported through the night. */
+export function nightSilence({ rows, dayStart, day, cal, th }) {
+  if (!hasTable(cal)) return null;
+  const st = settled(rows, th);
+  let best = null;
+  for (let i = 1; i < rows.length; i++) {
+    const p = rows[i - 1];
+    const s = rows[i];
+    if (s.t - p.t < NIGHT_GAP_MS || p.t < dayStart + 18 * HOUR || p.t >= dayStart + 27 * HOUR) continue;
+    if (!best || s.t - p.t > best.s.t - best.p.t) best = { p, s };
+  }
+  if (!best) return null;
+  const before = levelAt(st, best.p.t, -1, cal);
+  const after = levelAt(st, best.s.t, 1, cal);
+  const km = silenceKm(best.p, best.s);
+  const fell = before && after ? before.v - after.v : null;
+  const allow = before ? before.v * 0.025 + OVER_NORM * FALLBACK_PER_KM * km + BURN.idle * 0.5 : 0;
+  return { day, from: best.p.t, gapH: round1((best.s.t - best.p.t) / HOUR), km: round1(km), lostL: fell === null ? null : round1(Math.max(0, fell - allow)) };
+}
+/** nights: [{ day, gapH, lostL }] of the last 7 days (oldest first). A case when 2 or more nights
+ *  each lost NIGHT_MIN_L or more beyond their allowance, NIGHT_SUM_L or more in all. */
+export function nightlyCase({ nights, day }) {
+  const hits = nights.filter((n) => n && n.lostL >= NIGHT_MIN_L);
+  const sum = round1(hits.reduce((a, n) => a + n.lostL, 0));
+  if (hits.length < 2 || sum < NIGHT_SUM_L) return null;
+  return {
+    rule: 'nightly', severity: 'critical', key: `nightly:${hits[0].day}`, lostL: sum,
+    title: 'Трекер шөнө бүр унтарч, өглөө түлш дутуу',
+    detail: `Сүүлийн 7 хоногт ${hits.length} шөнө трекер ажиллахгүй болж, өглөө нь түвшин доогуур байсан: ` +
+      hits.map((n) => `${n.day} (${n.gapH} ц, ${n.lostL} л)`).join(', ') + `. Нийт ${sum} л тайлбаргүй. Шөнө машин хаана, хэнтэй байсныг шалгах.`,
+    facts: { nights: hits, sum, upTo: day },
+  };
 }
 
 // ------------------------------------------------------------------ 11 + 21: from the day's alerts

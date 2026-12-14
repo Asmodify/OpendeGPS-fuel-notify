@@ -64,7 +64,7 @@ try {
   check('unknown alert -> null', engine.evidence(987654, NOW) === null);
   check('meter check: the meter fell -> drop, its litres', ev?.meter?.verdict === 'drop' && ev.meter.lost === 80, ev?.meter);
 
-  // a live drain is re-dated to its confirmation 5 h later (so the dashboard shows it as new):
+  // a live drain is alerted at once since 2026-12-03 (it used to be re-dated to a 5 h check):
   // the evidence must still end at the detection, not take in the hours after it (1472УЕУ:
   // 24 L at a stop shown as 98.5 L, the road's burn counted in)
   const liveId = engine.raiseAlert({
@@ -74,7 +74,7 @@ try {
   engine.checkPendingDrains(T0 + 50 * MIN + 6 * 60 * MIN);
   const liveRow = db.getAlert(liveId);
   const evL = engine.evidence(liveId, NOW);
-  check('confirmed live drain: alert re-dated, evidence ends at the detection', liveRow.t > T0 + 5 * 60 * MIN && evL?.eventTo === T0 + 50 * MIN, { t: liveRow.t, eventTo: evL?.eventTo });
+  check('live drain: alerted at once (keeps its time), evidence ends at the detection', liveRow.t === T0 + 50 * MIN && evL?.eventTo === T0 + 50 * MIN, { t: liveRow.t, eventTo: evL?.eventTo });
   check('confirmed live drain: meter measured to the detection', evL?.meter?.verdict === 'drop' && evL.meter.lost === 80, evL?.meter);
 
   // a "drain" the fuel meter does not show (it reads 220 L flat): no litres, not evidence

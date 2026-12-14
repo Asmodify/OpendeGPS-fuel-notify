@@ -12,7 +12,7 @@ const MIN = 60e3;
 export const ALERTS_EXPORT_MAX = 100_000;
 export const ALERT_IDS_MAX = 2000;
 
-const VERDICT_LABEL = { unchecked: 'Шалгаагүй', confirmed: 'Хулгай батлагдсан', false_alarm: 'Худал дохио' };
+const VERDICT_LABEL = { unchecked: 'Шалгаагүй', confirmed: 'Хулгай батлагдсан', false_alarm: 'Худал дохио', moved: 'Шилжүүлсэн' };
 const YES = 'ТИЙМ';
 const NO = 'үгүй';
 const SEV_TONE = { [SEV_LABEL.critical]: 'bad', [SEV_LABEL.warning]: 'warn' };

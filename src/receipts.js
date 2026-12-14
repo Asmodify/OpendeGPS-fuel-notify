@@ -169,8 +169,9 @@ export function matchReceipts(receipts, refuels, { calFor, hasFuel = () => true,
   }
   const taken = new Set();
   const out = new Map();
-  // big receipts first, so each takes the big refuel of its day and the top-ups go to small ones
-  for (const r of [...receipts].sort((a, b) => b.litres - a.litres)) {
+  // big receipts first, so each takes the big refuel of its day and the top-ups go to small ones;
+  // a receipt read late from an import (backfill) only gets the refuels the others left
+  for (const r of [...receipts].sort((a, b) => (a.backfill ? 1 : 0) - (b.backfill ? 1 : 0) || b.litres - a.litres)) {
     const res = { ...r, status: 'ok', refuel: null, missing: null, room: null, nofit: false };
     out.set(r.id, res);
     if (!hasFuel(r.imei)) { res.status = 'nosensor'; continue; }
@@ -230,4 +231,34 @@ export function receiptTotals(list) {
   }
   for (const k of ['litres', 'wentIn', 'missing']) t[k] = round1(t[k]);
   return t;
+}
+
+/**
+ * Receipts read late from an import (backfill) that are the same fill as a receipt already in the
+ * list (a station's monthly list row and the driver's own entry): same truck, dated within 2 days,
+ * litres within 10 L or 3 %. Each list receipt pairs with one at most. Returns Map backfill id ->
+ * the id of the receipt it repeats. 2026-12-14: 3647УБТ 11-12 440.49 L (list) = 11-13 440 L (app).
+ */
+export function receiptDuplicates(receipts) {
+  const DAY_MS = 24 * 3600e3;
+  const day = (d) => Date.parse(`${d}T00:00:00Z`);
+  const own = receipts.filter((r) => !r.backfill);
+  const used = new Set();
+  const dup = new Map();
+  for (const b of receipts.filter((r) => r.backfill).sort((x, y) => y.litres - x.litres)) {
+    let best = null;
+    for (const r of own) {
+      if (used.has(r.id) || r.imei !== b.imei) continue;
+      const dd = Math.min(...[b.date, b.dateTo || b.date].flatMap((x) => [r.date, r.dateTo || r.date].map((y) => Math.abs(day(x) - day(y)))));
+      const dl = Math.abs(r.litres - b.litres);
+      if (dd > 2 * DAY_MS || dl > Math.max(10, b.litres * 0.03)) continue;
+      const score = dd / DAY_MS + dl / 10;
+      if (!best || score < best.score) best = { r, score };
+    }
+    if (best) {
+      used.add(best.r.id);
+      dup.set(b.id, best.r.id);
+    }
+  }
+  return dup;
 }

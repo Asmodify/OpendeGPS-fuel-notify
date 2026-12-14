@@ -28,6 +28,7 @@ export function recStateOf(rec) {
     offline: typeof rec.offline === 'boolean' ? rec.offline : null,
     offlineFrom: fin(rec.offlineFrom),
     outage: rec.outage ?? null,
+    quietCheck: rec.quietCheck ?? null,
     gps: rec.gps ?? null,
     afterHoursNight: rec.afterHoursNight ?? null,
     polledLevelT: fin(rec.polledLevelT),
@@ -51,6 +52,7 @@ function applyRecState(rec, s) {
   rec.offline = typeof s.offline === 'boolean' ? s.offline : undefined;
   rec.offlineFrom = fin(s.offlineFrom);
   rec.outage = isPlainObject(s.outage) && Number.isFinite(s.outage.from) ? s.outage : null;
+  rec.quietCheck = isPlainObject(s.quietCheck) && Number.isFinite(s.quietCheck.back) ? s.quietCheck : null;
   rec.gps = isPlainObject(s.gps) ? s.gps : null;
   rec.afterHoursNight = s.afterHoursNight ?? null;
   rec.polledLevelT = fin(s.polledLevelT);
