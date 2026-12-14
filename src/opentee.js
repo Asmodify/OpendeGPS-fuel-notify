@@ -119,6 +119,11 @@ export function toOpenTeeEvent(row, cal) {
   let afterMv = null;
   let deltaMv = null;
   let deltaL = null;
+  // a receipt alert closed as a double of another receipt: not a loss
+  if (row.type === 'receipt_mismatch' && x.duplicateOf) {
+    status = 'recovered';
+    severity = 'info';
+  }
   if (row.type === 'refuel' || row.type === 'fuel_drain') {
     const entry = ledgerEntry(row);
     const mv = entry.mv;

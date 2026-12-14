@@ -14,7 +14,7 @@ import { odoStepOk, motionStatsOf, sliceByTime } from './motion.js';
 import { routeOf } from './tracks.js';
 import { RouteGroups } from './routegroups.js';
 import {
-  RECEIPTS_KEY, RECEIPTS_MAX, MISSING_MIN_L, MISSING_MIN_PCT, parseReceiptText, receiptId, refuelsFromRows, matchReceipts, receiptTotals, localMs,
+  RECEIPTS_KEY, RECEIPTS_MAX, MISSING_MIN_L, MISSING_MIN_PCT, parseReceiptText, receiptId, refuelsFromRows, matchReceipts, receiptTotals, localMs, receiptDuplicates,
 } from './receipts.js';
 import {
   log, errText, num, int01, clamp, round, fromApiDate, shortName, haversineM, fmtDuration, fmtLocal,
@@ -1264,7 +1264,9 @@ export class Engine {
   }
 
   receiptResults(now = Date.now(), refuelRows = null) {
-    const list = this.receiptsStored();
+    // a late-read import row that repeats a receipt already here is the same fill: left out
+    const dups = receiptDuplicates(this.receiptsStored());
+    const list = this.receiptsStored().filter((r) => !dups.has(r.id));
     if (!list.length) return [];
     let rows = refuelRows;
     if (!rows) {
@@ -1334,6 +1336,21 @@ export class Engine {
   checkReceipts(now = Date.now(), mode = 'live') {
     this.rcCache = null; // runs after every poll and import: new refuels / receipts change the matches
     if (!this.receiptsStored().length) return;
+    // an alert raised for a late-read import row before it was known to repeat a receipt: closed
+    // as a double (info, not counted, not judged), unless a person already marked it
+    for (const [dupId, ofId] of receiptDuplicates(this.receiptsStored())) {
+      const id = this.db.alertIdByKey(`receipt:${dupId}`);
+      const row = id && this.db.getAlert(id);
+      if (!row || row.verdict || row.severity === 'info') continue;
+      const x = parseExtra(row.extra) || {};
+      this.db.updateAlert(id, {
+        severity: 'info',
+        title: `Давхар баримт: ${row.title}`,
+        detail: `Энэ баримт өөр баримттай давхардсан (нэг цэнэглэлт). ${withoutOpinion(row.detail)}`,
+        extra: JSON.stringify({ ...x, duplicateOf: ofId }),
+      });
+      this.alertsChangedForSummary();
+    }
     const tz = this.cfg.timezone;
     const fmt = (x) => `${Math.round(x)} L`;
     for (const r of this.receiptResults(now)) {
@@ -1962,7 +1979,7 @@ export class Engine {
     // receipts the tank does not account for (2026-12-14: they never got an opinion): those of the
     // last RECEIPT_OPINION_DAYS days, also late imports dated in the past
     for (const row of this.db.queryAlerts({ types: ['receipt_mismatch'], since: now - RECEIPT_OPINION_DAYS * DAY, limit: 1000 })) {
-      if (row.verdict || this.officerAsked?.has(row.id) || ids.includes(row.id)) continue;
+      if (row.verdict || row.severity === 'info' || this.officerAsked?.has(row.id) || ids.includes(row.id)) continue;
       const x = parseExtra(row.extra) || {};
       if (x.officer) continue; // judged already
       ids.push(row.id);

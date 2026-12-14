@@ -1748,7 +1748,7 @@ const EV_TYPES = ['fuel_drain', 'receipt_mismatch'];
 const EV_DEFAULT_TYPES = ['fuel_drain']; // receipt gaps are refuel shortfalls, not drains: opt in
 const EV_PRINT_MAX = 300; // pages one pack may hold (each loads its own chart and map)
 const EV_XLSX_MAX = 2000; // = ALERT_IDS_MAX on the server
-const isTheft = (a) => a.type === 'receipt_mismatch' || (a.type === 'fuel_drain' && !a.pending && a.severity !== 'info');
+const isTheft = (a) => (a.type === 'receipt_mismatch' && a.severity !== 'info') || (a.type === 'fuel_drain' && !a.pending && a.severity !== 'info');
 const lostLitres = (a) => {
   if (a.meter) return meterConfirms(a.meter) && isNum(a.meter.lost) ? Number(a.meter.lost) : null;
   return a.type === 'receipt_mismatch' ? (isNum(a.receipt?.missing) ? Number(a.receipt.missing) : null) : isNum(a.amountL) ? Number(a.amountL) : null;

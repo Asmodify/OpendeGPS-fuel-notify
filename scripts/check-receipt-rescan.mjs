@@ -139,4 +139,43 @@ pass('the check of a re-read receipt stays here; the app receipt check is sent')
   db.close?.();
   fs.rmSync(dir, { recursive: true, force: true });
 }
+// 6. a list row that repeats the driver's own receipt (3647УБТ 11-12 440.49 L list, 11-13 440 L app)
+//    is a double: the app receipt keeps the refuel, the list row is left out, its alert closed
+{
+  const { matchReceipts, receiptDuplicates } = await import('../src/receipts.js');
+  const app = { id: 'ot-app', imei: IMEI, vehicle: 'T', date: '2026-11-12', dateTo: '2026-11-13', litres: 440 };
+  const list = { id: 'ot-list', imei: IMEI, vehicle: 'T', date: '2026-11-11', dateTo: '2026-11-12', litres: 440.49, backfill: true };
+  const other = { id: 'ot-other', imei: IMEI, vehicle: 'T', date: '2026-11-20', dateTo: '2026-11-20', litres: 300, backfill: true };
+  const dups = receiptDuplicates([app, list, other]);
+  assert.deepEqual([...dups], [['ot-list', 'ot-app']]);
+  pass('a list row that repeats an app receipt is found as a double; a different fill is not');
+  // even without the double check, the app receipt claims the refuel first
+  const refuel = { id: 1, imei: IMEI, t: Date.parse('2026-11-12T10:16:00Z'), fromT: Date.parse('2026-11-12T10:00:00Z'), amountL: 427 };
+  const res = matchReceipts([list, app], [refuel], { calFor: () => ({}), tzMin: 480, now: Date.parse('2026-12-14T00:00:00Z') });
+  assert.equal(res.find((r) => r.id === 'ot-app').refuel?.id, 1);
+  pass('an app receipt gets the refuel before a late-read list row');
+
+  // an alert already raised for the list row is closed as a double, sent as recovered, not judged
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { Store } = await import('../src/db.js');
+  const { Engine } = await import('../src/engine.js');
+  const { toOpenTeeEvent } = await import('../src/opentee.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fw-dup-'));
+  const db = new Store(dir);
+  const engine = new Engine({ cfg: { thresholds: {}, defaultCalibration: { emptyMv: 0, fullMv: 10000, tankLiters: 600 }, calibrations: {}, timezone: 'Asia/Ulaanbaatar', dataDir: dir }, db, hub: null });
+  engine.raiseAlert({ key: 'receipt:ot-list', imei: IMEI, name: 'T', type: 'receipt_mismatch', severity: 'warning', t: Date.parse('2026-11-11T16:00:00Z'), title: 'Receipt 440 L, no refuel recorded', detail: 'x' }, 'backfill');
+  db.setSetting('receipts', [{ ...app, addedAt: 1 }, { ...list, addedAt: 2 }]);
+  engine.checkReceipts(Date.parse('2026-12-14T03:00:00Z'));
+  const row = db.getAlert(db.alertIdByKey('receipt:ot-list'));
+  assert.equal(row.severity, 'info');
+  assert.match(row.title, /^Давхар баримт/);
+  assert.equal(JSON.parse(row.extra).duplicateOf, 'ot-app');
+  assert.equal(toOpenTeeEvent(row, null).status, 'recovered');
+  assert.ok(!engine.receiptResults().some((r) => r.id === 'ot-list'), 'the double is left out of the receipt check');
+  pass('an alert raised for a double is closed (info, recovered in Open Teever) and the double left out');
+  db.close?.();
+  fs.rmSync(dir, { recursive: true, force: true });
+}
 console.log(`${ok} checks passed`);
