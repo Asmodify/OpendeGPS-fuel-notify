@@ -95,6 +95,7 @@ const SESSION_DAYS = 30;
 const SSO_DAYS = 15;
 const LOGIN_MAX_FAILS = 10; // per IP within LOGIN_WINDOW_MS
 const LOGIN_WINDOW_MS = 15 * 60e3;
+const LOGIN_IPS_MAX = 10000; // addresses with failed sign-ins remembered (the oldest go first)
 const digest = (x) => crypto.createHash('sha256').update(String(x)).digest();
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const sameSecret = (a, b) => typeof a === 'string' && typeof b === 'string' && !!a && !!b && crypto.timingSafeEqual(digest(a), digest(b));
@@ -107,7 +108,7 @@ function cookieOf(req, name) {
   return null;
 }
 
-function makeAuth(cfg) {
+export function makeAuth(cfg) {
   const password = cfg.dashboardPassword;
   if (!password) return null;
   const secret = cfg.sessionSecret || crypto.randomBytes(32).toString('hex'); // (sessions end on restart)
@@ -121,8 +122,11 @@ function makeAuth(cfg) {
   };
   const fail = (ip, list, now) => {
     list.push(now);
+    // newest last (a Map keeps insertion order); when full, the address that failed longest
+    // ago is forgotten, never all of them (clearing everything let one flood reset the count)
+    fails.delete(ip);
     fails.set(ip, list);
-    if (fails.size > 10000) fails.clear();
+    while (fails.size > LOGIN_IPS_MAX) fails.delete(fails.keys().next().value);
   };
   return {
     cookie: (value, maxAge) => `${COOKIE}=${value}; Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure}`,
@@ -208,10 +212,13 @@ export async function staffStillAllowed(settings, id, fetchFn = fetch) {
   }
 }
 
-function clientIp(req, trustProxy) {
+/** The client's address. Behind the proxy (TRUST_PROXY) the right-most X-Forwarded-For entry:
+ *  the one our proxy added. The left ones come from the client and can be anything (the first
+ *  one let each try claim a new address and slip past the sign-in limit). */
+export function clientIp(req, trustProxy) {
   if (trustProxy) {
-    const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-    if (xff) return xff;
+    const xff = String(req.headers['x-forwarded-for'] || '').split(',').map((x) => x.trim()).filter(Boolean);
+    if (xff.length) return xff[xff.length - 1];
   }
   return req.socket?.remoteAddress || 'unknown';
 }
