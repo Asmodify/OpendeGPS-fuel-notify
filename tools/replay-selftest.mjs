@@ -112,5 +112,16 @@ for (const [label, restartAfter, expectHold] of [['restart within 2 h', 30 * MIN
   }
 }
 
+// keepHours under 30 days would make every clean-up fail (the database keeps a month of data)
+{
+  const f = path.join(os.tmpdir(), `ftw-keephours-${process.pid}.json`);
+  fs.writeFileSync(f, '{"keepHours": 24}');
+  try {
+    check('config: keepHours is at least 720', loadConfig({ CONFIG: f }).keepHours === 720 && loadConfig({}).keepHours >= 720);
+  } finally {
+    fs.rmSync(f, { force: true });
+  }
+}
+
 console.log(`\n${failed ? 'FAILED' : 'OK'}: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

@@ -91,6 +91,8 @@ function readJson(file) {
   return JSON.parse(text);
 }
 
+const KEEP_HOURS_MIN = 720;
+
 function posNum(x, fallback, min = 0) {
   const n = Number(x);
   return Number.isFinite(n) && n >= min ? n : fallback;
@@ -155,7 +157,9 @@ export function loadConfig(env = process.env) {
   cfg.gapFetchesPerCycle = Math.round(posNum(cfg.gapFetchesPerCycle, 10, 1));
   cfg.backfillHours = posNum(cfg.backfillHours, 744, 0);
   cfg.replayHours = posNum(cfg.replayHours, 48, 0);
-  cfg.keepHours = posNum(cfg.keepHours, 1464, 1);
+  // at least 30 days: the database refuses to delete tracker data younger than that
+  // (db.js samples_keep_month), and a shorter setting made every clean-up fail
+  cfg.keepHours = Math.max(KEEP_HOURS_MIN, posNum(cfg.keepHours, 1464, 1));
   cfg.keepDays = posNum(cfg.keepDays, 90, 1);
   cfg.apiConcurrency = Math.round(posNum(cfg.apiConcurrency, 4, 1));
   cfg.apiTimeoutSeconds = posNum(cfg.apiTimeoutSeconds, 90, 5);
