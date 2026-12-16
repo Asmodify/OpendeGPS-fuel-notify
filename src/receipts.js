@@ -147,6 +147,15 @@ export function receiptId(r) {
   return `r${h.toString(36)}${s.length.toString(36)}`;
 }
 
+/** The time a receipt can match a refuel in: { at, from, to } (ms). */
+export function receiptWindow(r, tzMin = 480) {
+  const at = localMs(r.date, r.time, tzMin);
+  const from = r.time ? at - TIME_WINDOW_MS : at - DAY_BEFORE_MS;
+  // a receipt dated over two days ('24/25') may match a refuel on either day
+  const to = r.time ? at + TIME_WINDOW_MS : localMs(r.dateTo || r.date, null, tzMin) + DAY + DAY_AFTER_MS;
+  return { at, from, to };
+}
+
 /**
  * Checks each receipt against the refuels.
  *   receipts: stored rows { id, imei, vehicle, date, time, litres, addedAt }
@@ -177,10 +186,7 @@ export function matchReceipts(receipts, refuels, { calFor, hasFuel = () => true,
     if (!hasFuel(r.imei)) { res.status = 'nosensor'; continue; }
     const cal = calFor(r.imei) || {};
     const L = (mv) => (Number.isFinite(mv) ? litersAt(mv, cal) : null);
-    const at = localMs(r.date, r.time, tzMin);
-    const from = r.time ? at - TIME_WINDOW_MS : at - DAY_BEFORE_MS;
-    // a receipt dated over two days ('24/25') may match a refuel on either day
-    const to = r.time ? at + TIME_WINDOW_MS : localMs(r.dateTo || r.date, null, tzMin) + DAY + DAY_AFTER_MS;
+    const { at, from, to } = receiptWindow(r, tzMin);
     let best = null;
     for (const a of byImei.get(r.imei) || []) {
       const t = a.fromT ?? a.t;
@@ -234,17 +240,25 @@ export function receiptTotals(list) {
 }
 
 /**
- * Receipts read late from an import (backfill) that are the same fill as a receipt already in the
- * list (a station's monthly list row and the driver's own entry): same truck, dated within 2 days,
- * litres within 10 L or 3 %. Each list receipt pairs with one at most. Returns Map backfill id ->
- * the id of the receipt it repeats. 2026-12-14: 3647УБТ 11-12 440.49 L (list) = 11-13 440 L (app).
+ * Receipts read late from an import (backfill) that may be the same fill as a receipt already in
+ * the list (a station's monthly list row and the driver's own entry): same truck, dated within 2
+ * days, litres within 10 L or 3 %. Each list receipt pairs with one at most.
+ *
+ * Two real fills of a similar size two days apart look the same, so a pair is a sure double only
+ * when the tank tells: both receipts can match the same one refuel, and there is no second refuel
+ * in their time (refuels: matchReceipts' shape). Then the late row is left out. Any other pair
+ * stays counted, marked for a person to look at (2026-12-16: an automatic "double" must never
+ * hide a loss). Without refuels nothing is sure.
+ * Returns { sure: Map backfill id -> the id it repeats, maybe: Map backfill id -> the id }.
+ * 2026-12-14: 3647УБТ 11-12 440.49 L (list) = 11-13 440 L (app).
  */
-export function receiptDuplicates(receipts) {
+export function receiptDuplicates(receipts, { refuels = null, tzMin = 480 } = {}) {
   const DAY_MS = 24 * 3600e3;
   const day = (d) => Date.parse(`${d}T00:00:00Z`);
   const own = receipts.filter((r) => !r.backfill);
   const used = new Set();
-  const dup = new Map();
+  const sure = new Map();
+  const maybe = new Map();
   for (const b of receipts.filter((r) => r.backfill).sort((x, y) => y.litres - x.litres)) {
     let best = null;
     for (const r of own) {
@@ -255,10 +269,18 @@ export function receiptDuplicates(receipts) {
       const score = dd / DAY_MS + dl / 10;
       if (!best || score < best.score) best = { r, score };
     }
-    if (best) {
-      used.add(best.r.id);
-      dup.set(b.id, best.r.id);
+    if (!best) continue;
+    used.add(best.r.id);
+    let one = false;
+    if (Array.isArray(refuels)) {
+      const wb = receiptWindow(b, tzMin);
+      const wr = receiptWindow(best.r, tzMin);
+      const inside = (t, w) => t >= w.from && t <= w.to;
+      const near = refuels.filter((a) => a && a.imei === b.imei && Number.isFinite(a.fromT ?? a.t))
+        .map((a) => a.fromT ?? a.t).filter((t) => inside(t, wb) || inside(t, wr));
+      one = near.length === 1 && inside(near[0], wb) && inside(near[0], wr);
     }
+    (one ? sure : maybe).set(b.id, best.r.id);
   }
-  return dup;
+  return { sure, maybe };
 }

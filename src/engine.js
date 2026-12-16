@@ -1315,10 +1315,11 @@ export class Engine {
   }
 
   receiptResults(now = Date.now(), refuelRows = null) {
-    // a late-read import row that repeats a receipt already here is the same fill: left out
-    const dups = receiptDuplicates(this.receiptsStored());
-    const list = this.receiptsStored().filter((r) => !dups.has(r.id));
-    if (!list.length) return [];
+    const stored = this.receiptsStored();
+    if (!stored.length) {
+      this.receiptDups = { sure: new Map(), maybe: new Map() };
+      return [];
+    }
     let rows = refuelRows;
     if (!rows) {
       try {
@@ -1328,7 +1329,15 @@ export class Engine {
         rows = [];
       }
     }
-    return matchReceipts(list, refuelsFromRows(rows), {
+    const refuels = refuelsFromRows(rows);
+    // a late-read import row that repeats a receipt already here and the same one refuel is the
+    // same fill: left out. One that only looks like it (a second refuel, or none) stays counted,
+    // marked for a person.
+    const dups = receiptDuplicates(stored, { refuels, tzMin: this.tzOffsetMin });
+    this.receiptDups = dups;
+    const list = stored.filter((r) => !dups.sure.has(r.id)).map((r) => (dups.maybe.has(r.id) ? { ...r, maybeDuplicateOf: dups.maybe.get(r.id) } : r));
+    if (!list.length) return [];
+    return matchReceipts(list, refuels, {
       calFor: (imei) => this.vehicleCal(imei),
       hasFuel: (imei) => this.recs.get(imei)?.v.hasFuel ?? true,
       tzMin: this.tzOffsetMin, now, dataFrom: this.receiptDataFrom(), hasData: this.receiptHasData(),
@@ -1387,9 +1396,11 @@ export class Engine {
   checkReceipts(now = Date.now(), mode = 'live') {
     this.rcCache = null; // runs after every poll and import: new refuels / receipts change the matches
     if (!this.receiptsStored().length) return;
-    // an alert raised for a late-read import row before it was known to repeat a receipt: closed
-    // as a double (info, not counted, not judged), unless a person already marked it
-    for (const [dupId, ofId] of receiptDuplicates(this.receiptsStored())) {
+    const results = this.receiptResults(now);
+    const { sure, maybe } = this.receiptDups || { sure: new Map(), maybe: new Map() };
+    // an alert raised for a late-read import row before it was known to repeat a receipt and its
+    // refuel: closed as a double (info, not counted, not judged), unless a person already marked it
+    for (const [dupId, ofId] of sure) {
       const id = this.db.alertIdByKey(`receipt:${dupId}`);
       const row = id && this.db.getAlert(id);
       if (!row || row.verdict || row.severity === 'info') continue;
@@ -1398,13 +1409,13 @@ export class Engine {
         severity: 'info',
         title: `Давхар баримт: ${row.title}`,
         detail: `Энэ баримт өөр баримттай давхардсан (нэг цэнэглэлт). ${withoutOpinion(row.detail)}`,
-        extra: JSON.stringify({ ...x, duplicateOf: ofId }),
+        extra: JSON.stringify({ ...x, duplicateOf: ofId, severityBefore: row.severity }),
       });
       this.alertsChangedForSummary();
     }
     const tz = this.cfg.timezone;
     const fmt = (x) => `${Math.round(x)} L`;
-    for (const r of this.receiptResults(now)) {
+    for (const r of results) {
       try {
         // a receipt dated more than 3 days back (a late import): saved, not notified
         const rMode = mode === 'live' && localMs(r.dateTo || r.date, null, this.tzOffsetMin) < now - 3 * DAY ? 'backfill' : mode;
@@ -1431,6 +1442,30 @@ export class Engine {
         }
       } catch (e) {
         log('error', 'Checking a fuel receipt failed:', e);
+      }
+    }
+    const byId = new Map(this.receiptsStored().map((r) => [r.id, r]));
+    // closed as a double by the older rule (similar litres alone) but not sure now: opened again,
+    // and every such pair is marked for a person
+    for (const [dupId, ofId] of maybe) {
+      const id = this.db.alertIdByKey(`receipt:${dupId}`);
+      const row = id && this.db.getAlert(id);
+      if (!row) continue;
+      const x = parseExtra(row.extra) || {};
+      const o = byId.get(ofId);
+      const note = `Өөр баримттай (${o ? `${o.date}, ${Math.round(o.litres)} л` : ofId}) давхардсан байж магадгүй. Нэг цэнэглэлт гэж батлагдаагүй тул тооцоонд үлдсэн: шалгана уу. `;
+      if (row.severity === 'info' && x.duplicateOf && !row.verdict) {
+        const { duplicateOf, severityBefore, ...rest } = x;
+        this.db.updateAlert(id, {
+          severity: severityBefore || (x.missingL !== undefined ? 'critical' : 'warning'),
+          title: String(row.title).replace(/^Давхар баримт: /, ''),
+          detail: `${note}${String(row.detail).replace(/^Энэ баримт өөр баримттай давхардсан \(нэг цэнэглэлт\)\. /, '')}`,
+          extra: JSON.stringify({ ...rest, maybeDuplicateOf: ofId }),
+        });
+        this.alertsChangedForSummary();
+      } else if (!x.maybeDuplicateOf && !row.verdict) {
+        this.db.updateAlert(id, { detail: `${note}${row.detail}`, extra: JSON.stringify({ ...x, maybeDuplicateOf: ofId }) });
+        this.alertsChangedForSummary();
       }
     }
   }

@@ -146,11 +146,23 @@ pass('the check of a re-read receipt stays here; the app receipt check is sent')
   const app = { id: 'ot-app', imei: IMEI, vehicle: 'T', date: '2026-11-12', dateTo: '2026-11-13', litres: 440 };
   const list = { id: 'ot-list', imei: IMEI, vehicle: 'T', date: '2026-11-11', dateTo: '2026-11-12', litres: 440.49, backfill: true };
   const other = { id: 'ot-other', imei: IMEI, vehicle: 'T', date: '2026-11-20', dateTo: '2026-11-20', litres: 300, backfill: true };
-  const dups = receiptDuplicates([app, list, other]);
-  assert.deepEqual([...dups], [['ot-list', 'ot-app']]);
-  pass('a list row that repeats an app receipt is found as a double; a different fill is not');
-  // even without the double check, the app receipt claims the refuel first
   const refuel = { id: 1, imei: IMEI, t: Date.parse('2026-11-12T10:16:00Z'), fromT: Date.parse('2026-11-12T10:00:00Z'), amountL: 427 };
+  const dups = receiptDuplicates([app, list, other], { refuels: [refuel], tzMin: 480 });
+  assert.deepEqual([...dups.sure], [['ot-list', 'ot-app']]);
+  assert.equal(dups.maybe.size, 0);
+  pass('a list row that repeats an app receipt and its one refuel is a double; a different fill is not');
+  // two real fills 2 days apart with about the same litres: two refuels -> not a double
+  const refuel2 = { id: 2, imei: IMEI, t: Date.parse('2026-11-11T02:16:00Z'), fromT: Date.parse('2026-11-11T02:00:00Z'), amountL: 430 };
+  const two = receiptDuplicates([app, list], { refuels: [refuel, refuel2], tzMin: 480 });
+  assert.equal(two.sure.size, 0);
+  assert.deepEqual([...two.maybe], [['ot-list', 'ot-app']]);
+  pass('a second refuel in their time: not a double, kept and marked for a person');
+  const none = receiptDuplicates([app, list], { refuels: [], tzMin: 480 });
+  assert.equal(none.sure.size, 0);
+  assert.equal(none.maybe.size, 1);
+  assert.equal(receiptDuplicates([app, list]).sure.size, 0);
+  pass('no refuel (or refuels unknown): not a double');
+  // even without the double check, the app receipt claims the refuel first
   const res = matchReceipts([list, app], [refuel], { calFor: () => ({}), tzMin: 480, now: Date.parse('2026-12-14T00:00:00Z') });
   assert.equal(res.find((r) => r.id === 'ot-app').refuel?.id, 1);
   pass('an app receipt gets the refuel before a late-read list row');
@@ -167,6 +179,7 @@ pass('the check of a re-read receipt stays here; the app receipt check is sent')
   const engine = new Engine({ cfg: { thresholds: {}, defaultCalibration: { emptyMv: 0, fullMv: 10000, tankLiters: 600 }, calibrations: {}, timezone: 'Asia/Ulaanbaatar', dataDir: dir }, db, hub: null });
   engine.raiseAlert({ key: 'receipt:ot-list', imei: IMEI, name: 'T', type: 'receipt_mismatch', severity: 'warning', t: Date.parse('2026-11-11T16:00:00Z'), title: 'Receipt 440 L, no refuel recorded', detail: 'x' }, 'backfill');
   db.setSetting('receipts', [{ ...app, addedAt: 1 }, { ...list, addedAt: 2 }]);
+  engine.raiseAlert({ type: 'refuel', imei: IMEI, name: 'T', severity: 'info', t: Date.parse('2026-11-12T10:16:00Z'), fromT: Date.parse('2026-11-12T10:00:00Z'), amountMv: 4270, title: 'Refuel', detail: 'x', fromMv: 1000, toMv: 5270 }, 'backfill');
   engine.checkReceipts(Date.parse('2026-12-14T03:00:00Z'));
   const row = db.getAlert(db.alertIdByKey('receipt:ot-list'));
   assert.equal(row.severity, 'info');
@@ -175,6 +188,18 @@ pass('the check of a re-read receipt stays here; the app receipt check is sent')
   assert.equal(toOpenTeeEvent(row, null).status, 'recovered');
   assert.ok(!engine.receiptResults().some((r) => r.id === 'ot-list'), 'the double is left out of the receipt check');
   pass('an alert raised for a double is closed (info, recovered in Open Teever) and the double left out');
+
+  // a second refuel turns up (two real fills): the closed alert opens again, counted, marked
+  engine.raiseAlert({ type: 'refuel', imei: IMEI, name: 'T', severity: 'info', t: Date.parse('2026-11-11T02:16:00Z'), fromT: Date.parse('2026-11-11T02:00:00Z'), amountMv: 4300, title: 'Refuel', detail: 'x', fromMv: 1000, toMv: 5300 }, 'backfill');
+  engine.checkReceipts(Date.parse('2026-12-14T04:00:00Z'));
+  const again = db.getAlert(db.alertIdByKey('receipt:ot-list'));
+  assert.notEqual(again.severity, 'info');
+  assert.doesNotMatch(again.title, /Давхар баримт/);
+  assert.match(again.detail, /давхардсан байж магадгүй/);
+  assert.equal(JSON.parse(again.extra).maybeDuplicateOf, 'ot-app');
+  assert.equal(JSON.parse(again.extra).duplicateOf, undefined);
+  assert.ok(engine.receiptResults().some((r) => r.id === 'ot-list'), 'kept in the receipt check');
+  pass('two refuels: the alert closed as a double opens again, counted, marked for a person');
   db.close?.();
   fs.rmSync(dir, { recursive: true, force: true });
 }
