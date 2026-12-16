@@ -203,4 +203,36 @@ pass('the check of a re-read receipt stays here; the app receipt check is sent')
   db.close?.();
   fs.rmSync(dir, { recursive: true, force: true });
 }
+// 7. the list keeps receipts by their date (90 days), not by count; a paste never fails for a full list
+{
+  const { pruneReceipts, receiptKept, RECEIPTS_KEEP_DAYS } = await import('../src/receipts.js');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { Store } = await import('../src/db.js');
+  const { Engine } = await import('../src/engine.js');
+  const nowMs = Date.parse('2026-12-16T03:00:00Z');
+  assert.equal(RECEIPTS_KEEP_DAYS, 90);
+  assert.ok(receiptKept({ date: '2026-09-18' }, nowMs) && !receiptKept({ date: '2026-09-16' }, nowMs));
+  assert.ok(receiptKept({ date: '2026-09-10', dateTo: '2026-09-20' }, nowMs), 'a two-day receipt counts by its last day');
+  const many = Array.from({ length: 6000 }, (_, i) => ({ id: `n${i}`, imei: IMEI, vehicle: 'T', date: '2026-12-01', litres: 100 + (i % 50) }));
+  assert.equal(pruneReceipts([...many, { id: 'old', imei: IMEI, date: '2026-08-01', litres: 50 }], nowMs).length, 6000);
+  pass('receipts are kept by date (90 days), not capped by count');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fw-keep-'));
+  const db = new Store(dir);
+  const engine = new Engine({ cfg: { thresholds: {}, defaultCalibration: { emptyMv: 0, fullMv: 10000, tankLiters: 600 }, calibrations: {}, timezone: 'Asia/Ulaanbaatar', dataDir: dir }, db, hub: null });
+  engine.addRec(IMEI, { name: '1874УЕУ' }, true);
+  db.setSetting('receipts', [...many, { id: 'old', imei: IMEI, vehicle: 'T', date: '2026-08-01', litres: 50 }]);
+  const res = engine.addReceipts({ text: '1874УЕУ\t2026-12-10\t321\n1874УЕУ\t2026-08-02\t222' }, nowMs);
+  assert.equal(res.added, 1);
+  assert.equal(res.skipped.length, 1);
+  assert.match(res.skipped[0].reason, /older than 90 days/);
+  const stored = engine.receiptsStored();
+  assert.equal(stored.length, 6001);
+  assert.ok(!stored.some((r) => r.id === 'old'), 'the receipt dated past 90 days left the list');
+  pass('a paste onto 6000 receipts works; receipts past 90 days leave the list, an old pasted one is skipped with a reason');
+  db.close?.();
+  fs.rmSync(dir, { recursive: true, force: true });
+}
 console.log(`${ok} checks passed`);

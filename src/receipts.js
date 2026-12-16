@@ -11,7 +11,11 @@ import { litersAt } from './ledger.js';
 const HOUR = 3600e3;
 const DAY = 24 * HOUR;
 export const RECEIPTS_KEY = 'receipts';
-export const RECEIPTS_MAX = 5000;
+// receipts dated more than this long ago leave the list (the receipt_mismatch alerts are kept as
+// long as other alerts, 90 days). Longer than the Open Tee feed's daily re-read (opentee.js
+// RESCAN_DAYS, 75), so the re-read never adds back what was let go. (Until 2026-12-16 the list was
+// capped at 5000 receipts, the oldest dropped silently - one or two months of the fleet.)
+export const RECEIPTS_KEEP_DAYS = 90;
 // a receipt is "short" when at least this much of it is missing from the tank
 export const MISSING_MIN_L = 20;
 export const MISSING_MIN_PCT = 5;
@@ -283,4 +287,14 @@ export function receiptDuplicates(receipts, { refuels = null, tzMin = 480 } = {}
     (one ? sure : maybe).set(b.id, best.r.id);
   }
   return { sure, maybe };
+}
+
+/** Whether a receipt is still kept (dated within RECEIPTS_KEEP_DAYS of now, local days). */
+export function receiptKept(r, now = Date.now(), tzMin = 480) {
+  const oldest = new Date(now + tzMin * 60e3 - RECEIPTS_KEEP_DAYS * DAY).toISOString().slice(0, 10);
+  return String(r?.dateTo || r?.date || '') >= oldest;
+}
+/** The receipts still kept (see receiptKept). */
+export function pruneReceipts(list, now = Date.now(), tzMin = 480) {
+  return (list || []).filter((r) => receiptKept(r, now, tzMin));
 }

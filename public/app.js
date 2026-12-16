@@ -2200,7 +2200,10 @@ async function importReceipts(btn) {
     S.receipts.loadedAt = Date.now();
     const skipped = r.skipped || [];
     const unknown = skipped.filter((s) => s.reason === 'unknown vehicle').length;
-    setHTML(msg, html`<b>${r.added} нэмэгдсэн</b>${r.duplicates ? `, ${r.duplicates} аль хэдийн байсан` : ''}${skipped.length ? html`, <span class="rc-bad">${skipped.length} уншигдаагүй</span> <span class="muted">(${unknown ? `${unknown} мөрийн машин олдсонгүй` : ''}${unknown && skipped.length > unknown ? ', ' : ''}${skipped.length > unknown ? `${skipped.length - unknown} мөрөнд огноо эсвэл литр алга` : ''}; жишээ нь ${skipped[0].line}-р мөр: “${skipped[0].text.replace(/\t/g, '  ')}”)</span>` : ''}.`);
+    const old = skipped.filter((s) => /^older than/.test(s.reason)).length;
+    const why = [unknown ? `${unknown} мөрийн машин олдсонгүй` : '', old ? `${old} баримт 90 хоногоос хуучин` : '',
+      skipped.length > unknown + old ? `${skipped.length - unknown - old} мөрөнд огноо эсвэл литр алга` : ''].filter(Boolean).join(', ');
+    setHTML(msg, html`<b>${r.added} нэмэгдсэн</b>${r.duplicates ? `, ${r.duplicates} аль хэдийн байсан` : ''}${skipped.length ? html`, <span class="rc-bad">${skipped.length} уншигдаагүй</span> <span class="muted">(${why}; жишээ нь ${skipped[0].line}-р мөр: “${skipped[0].text.replace(/\t/g, '  ')}”)</span>` : ''}.`);
     if (r.added) $('#r-rc-text').value = '';
     renderReceipts();
     if (r.added) { loadVehicles(); S.alerts.loadedAt = 0; }

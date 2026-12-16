@@ -14,7 +14,7 @@ import { odoStepOk, motionStatsOf, sliceByTime } from './motion.js';
 import { routeOf } from './tracks.js';
 import { RouteGroups } from './routegroups.js';
 import {
-  RECEIPTS_KEY, RECEIPTS_MAX, MISSING_MIN_L, MISSING_MIN_PCT, parseReceiptText, receiptId, refuelsFromRows, matchReceipts, receiptTotals, localMs, receiptDuplicates,
+  RECEIPTS_KEY, RECEIPTS_KEEP_DAYS, receiptKept, pruneReceipts, MISSING_MIN_L, MISSING_MIN_PCT, parseReceiptText, receiptId, refuelsFromRows, matchReceipts, receiptTotals, localMs, receiptDuplicates,
 } from './receipts.js';
 import {
   log, errText, num, int01, clamp, round, fromApiDate, shortName, haversineM, fmtDuration, fmtLocal,
@@ -1356,19 +1356,22 @@ export class Engine {
     if (body.text.length > 2_000_000) throw bad('Нэг удаад хэт их текст байна');
     const vehicles = [...this.recs.values()].map((r) => ({ imei: r.imei, name: r.v.name, shortName: shortName(r.v.name), plate: r.info.plate }));
     const { rows, skipped } = parseReceiptText(body.text, vehicles);
-    const stored = this.receiptsStored();
+    const before = this.receiptsStored();
+    // receipts dated more than RECEIPTS_KEEP_DAYS back leave the list (no count cap: a paste
+    // never fails for a full list)
+    const stored = pruneReceipts(before, now, this.tzOffsetMin);
     const ids = new Set(stored.map((r) => r.id));
     let added = 0;
     let duplicates = 0;
     for (const r of rows) {
       const id = receiptId(r);
       if (ids.has(id)) { duplicates++; continue; }
+      if (!receiptKept(r, now, this.tzOffsetMin)) { skipped.push({ line: r.line, text: `${r.vehicle} ${r.date} ${r.litres}`, reason: `older than ${RECEIPTS_KEEP_DAYS} days` }); continue; }
       ids.add(id);
       stored.push({ id, imei: r.imei, vehicle: r.vehicle, date: r.date, ...(r.dateTo ? { dateTo: r.dateTo } : {}), time: r.time, litres: r.litres, addedAt: now });
       added++;
     }
-    if (stored.length > RECEIPTS_MAX) throw bad(`Хамгийн ихдээ ${RECEIPTS_MAX} баримт хадгална; эхлээд хуучныг нь устгана уу`);
-    if (added) {
+    if (added || stored.length !== before.length) {
       this.db.setSetting(RECEIPTS_KEY, stored);
       this.ledger?.touch('receipts');
       // found on import: shown in the result right away, recorded without pop-ups

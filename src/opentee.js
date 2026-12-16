@@ -31,7 +31,7 @@ import crypto from 'node:crypto';
 import { log, errText, num, round, shortName, clamp } from './util.js';
 import { parseExtra, isPendingDrain, ledgerEntry, litersAt, fuelEventLitres } from './ledger.js';
 import { mnTitle, mnDetail } from './mn.js';
-import { RECEIPTS_KEY, RECEIPTS_MAX } from './receipts.js';
+import { RECEIPTS_KEY, RECEIPTS_KEEP_DAYS, receiptKept, pruneReceipts } from './receipts.js';
 
 const DEFAULT_URL = 'https://api.opendevelopment.mn';
 const PATH = '/api/v1/integrations/fuel-warner/events';
@@ -64,7 +64,7 @@ const UPLOAD_LATE_MS = 18 * 3600 * 1000;
 // result is not sent back (the import already carries its own check). 2026-12-14.
 const RESCAN_KEY = 'opentee.receiptRescanAt';
 const RESCAN_EVERY_MS = 24 * 3600 * 1000;
-const RESCAN_DAYS = 75;
+const RESCAN_DAYS = Math.min(75, RECEIPTS_KEEP_DAYS - 15); // well inside what the receipt list keeps
 const ZERO_UUID = '00000000-0000-0000-0000-000000000000';
 
 /** Warner alert type -> Open Tee fuel event type. Every alert type the warner raises is sent. */
@@ -466,6 +466,7 @@ export class OpenTeeLink {
             if (x?.id && !rescanFrom) noTracker.add(String(x.id));
             continue;
           }
+          if (!receiptKept(r, now, this.tzMin())) continue; // older than the list keeps
           if (rescanFrom) {
             if (byId.has(r.id)) continue; // the re-read only adds what the cursor missed
             r.backfill = true;
@@ -480,7 +481,7 @@ export class OpenTeeLink {
           }
           changed = true;
         }
-        if (changed) this.engine.db.setSetting(RECEIPTS_KEY, stored.slice(-RECEIPTS_MAX));
+        if (changed) this.engine.db.setSetting(RECEIPTS_KEY, pruneReceipts(stored, now, this.tzMin()));
       }
       if (body?.cursor && body.cursor !== cursor) {
         cursor = String(body.cursor);
