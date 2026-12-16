@@ -256,22 +256,39 @@ export class Engine {
   }
 
   /** Re-feed recently stored samples so detectors resume where they were before a restart.
-   *  Alerts found again are matched to stored ones by key; nothing new is created. */
-  replay() {
+   *  Only samples the detector had already been given (up to the time saved per truck,
+   *  `pushed:<imei>`) are replayed: alerts found again are matched to stored ones by key and
+   *  nothing new is created. Samples stored but never judged (held after a GPS gap while the
+   *  backlog arrived, when the program stopped) are held again, or - when the newest of them is
+   *  older than HOLD_MAX_MS - judged now in backfill mode, so a drain in them is stored. */
+  replay(now = Date.now()) {
     const t0 = Date.now();
-    const cut = t0 - this.cfg.replayHours * HOUR;
+    const cut = now - this.cfg.replayHours * HOUR;
     let n = 0;
+    let after = 0;
     for (const rec of this.recs.values()) {
       if (!rec.det || rec.lastT == null) continue;
       const start = this.db.replayStart(rec.imei, cut);
       if (start == null) continue;
       const rows = this.db.samplesFrom(rec.imei, start);
-      this.pushSamples(rec, rows, 'replay');
-      n += rows.length;
+      const pushed = Number(this.db.getSetting(`pushed:${rec.imei}`, null));
+      // unknown (saved before this was kept): everything is replayed, as before
+      const k = Number.isFinite(pushed) && pushed > 0 ? rows.findIndex((r) => r.t > pushed) : -1;
+      this.pushSamples(rec, k < 0 ? rows : rows.slice(0, k), 'replay');
+      n += k < 0 ? rows.length : k;
+      if (k < 0) continue;
+      const rest = rows.slice(k);
+      after += rest.length;
+      if (now - rest[rest.length - 1].t < HOLD_MAX_MS && rec.lastPushed) {
+        rec.hold = { from: rec.lastPushed.t, since: now };
+        log('info', `${rec.v.name} (${rec.imei}): ${rest.length} sample(s) after ${fmtLocal(rec.lastPushed.t, this.cfg.timezone)} not judged before the restart - waiting for the tracker's backlog again`);
+      } else {
+        this.pushSamples(rec, rest, 'backfill');
+      }
     }
     this.stats.replaySamples = n;
     this.stats.replayMs = Date.now() - t0;
-    log('info', `Replayed ${n} stored samples for ${this.recs.size} vehicles in ${this.stats.replayMs} ms`);
+    log('info', `Replayed ${n} stored samples for ${this.recs.size} vehicles in ${this.stats.replayMs} ms${after ? `; ${after} not judged before the restart` : ''}`);
   }
 
   allRecs() {
@@ -937,6 +954,15 @@ export class Engine {
       }
     } finally {
       rec.mode = 'live';
+      // how far this truck's samples were judged, so a restart replays only those (replay())
+      if (mode !== 'replay' && rec.detT > (rec.savedDetT ?? -Infinity)) {
+        try {
+          this.db.setSetting(`pushed:${rec.imei}`, rec.detT);
+          rec.savedDetT = rec.detT;
+        } catch (e) {
+          log('error', 'Saving the judged-up-to time failed:', e);
+        }
+      }
     }
   }
 
