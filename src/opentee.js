@@ -85,6 +85,10 @@ const TYPE_MAP = {
   receipt_mismatch: 'RECEIPT_MISMATCH',
   drive_rest_soon: 'DRIVE_REST_SOON',
   drive_no_rest: 'DRIVE_NO_REST',
+  // Автомат шалгалт cases (engine.runAutoCheck). The API must list 'AUTO_CHECK' in its accepted
+  // warner types (opendev_server controller/fuelWarner.js WARNER_TYPES, migration 049): an older
+  // API skips them, and they go only once the case changes again or OPENTEE_RESEND=1.
+  auto_check: 'AUTO_CHECK',
 };
 const DRIVE_TYPES = new Set(['drive_rest_soon', 'drive_no_rest']);
 export const OPENTEE_TYPES = Object.keys(TYPE_MAP);
@@ -157,6 +161,11 @@ export function toOpenTeeEvent(row, cal) {
     // the tank before and after the fill the receipt was matched to
     beforeL = num(x.beforeL) === null ? null : round(num(x.beforeL), 1);
     afterL = num(x.afterL) === null ? null : round(num(x.afterL), 1);
+  }
+  // an Автомат шалгалт case: the litres it could not explain, when it names them
+  if (row.type === 'auto_check') {
+    const lost = num(x.lostL);
+    deltaL = lost === null ? null : round(-lost, 1);
   }
   const title = mnTitle(row.title || '');
   const detail = mnDetail(row.detail || '');
