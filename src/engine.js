@@ -7,7 +7,7 @@ import { ledgerEntry, litersAt, fuelPct, amountLitres, fuelEventLitres, isPendin
 import { gpsFault, fuelSensorState, fuelFaultInfo, buildFleetStatusSheets } from './fleetstatus.js';
 import { validPos } from './refuelplaces.js';
 import { meterCheck, CONFIRMS, probeFault } from './meter.js';
-import { gapCases, roomCases, sensorDay, sensorCase, dayBalance, balanceCase, transferCases, afterfillCases, fitNorm, nightSilence, nightlyCase, NORM_MIN_DAYS, NORM_KEEP_DAYS } from './autocheck.js';
+import { gapCases, burnAllowL, silentIdleHours, silenceKm, roomCases, sensorDay, sensorCase, dayBalance, balanceCase, transferCases, afterfillCases, fitNorm, nightSilence, nightlyCase, NORM_MIN_DAYS, NORM_KEEP_DAYS } from './autocheck.js';
 import { mnTitle, mnDetail, mnAlertTypes } from './mn.js';
 import { secondOpinion, opinionText, withoutOpinion, meterLine, officerOn, OFFICER_MONTHLY_MAX, OFFICER_VERDICT_MIN } from './officer.js';
 import { odoStepOk, motionStatsOf, sliceByTime } from './motion.js';
@@ -96,6 +96,19 @@ export function autoCheckDays({ now, tzOffsetMin, lastRun = null, lastFinal = nu
   for (let d = from; d <= finalDay; d = shift(d, 1)) out.push({ day: d, final: true });
   if (firstDay > finalDay && !(lastRun >= firstDay)) out.push({ day: firstDay, final: false });
   return out;
+}
+
+/** The sensor reading (mV) at which the tank holds `litres` (litersAt inverted by bisection between
+ *  0 and hi, the table being rising). */
+function mvForLitres(litres, cal, hi) {
+  let lo = 0;
+  let top = Math.max(hi, 1);
+  for (let k = 0; k < 40; k++) {
+    const mid = (lo + top) / 2;
+    if (litersAt(mid, cal) < litres) lo = mid;
+    else top = mid;
+  }
+  return (lo + top) / 2;
 }
 
 function hashStr(s) {
@@ -775,7 +788,7 @@ export class Engine {
     // covers the battery switch cut): the driver's night stop. Unknown ignition and power count
     // as engine on, so such a silence is alerted as before.
     const engineOff = !moving && (i.ign === 0 || (Number.isFinite(i.pwr) && !this.engineOnPower(i.pwr, this.detState(rec)?.runV)));
-    return { from: i.lastSeen, mv, lat: i.lat ?? null, lng: i.lng ?? null, moving, engineOff, alerted: false };
+    return { from: i.lastSeen, mv, lat: i.lat ?? null, lng: i.lng ?? null, odoKm: i.odometerKm ?? null, moving, engineOff, alerted: false };
   }
 
   /** The fuel level across a silence that just ended: before / after, the change and how much
@@ -792,14 +805,33 @@ export class Engine {
     const moved = !known || km > 0.5;
     // the reading now is a single raw sample: more slosh while driving
     const margin = (i.speed ?? 0) >= 3 ? 300 : 0;
-    const allowDrop = (moved ? th.drainTripMv + th.consumptionMvPerHour * hours * 1.5 : th.drainParkedMv) + margin;
-    const allowRise = th.refuelMv + margin;
     const cal = this.vehicleCal(rec.imei);
     const hasL = !!(cal.tankLiters || (Array.isArray(cal.table) && cal.table.length >= 2));
+    // what the silence may have burnt: as the Автомат шалгалт gap rule (autocheck.js gapCases),
+    // the km covered (odometer, else 1.3 x the straight line) at the truck's own norm plus at
+    // most 3 idle hours. (Until 2026-12-16 every silent hour was allowed 1.5 x the hourly burn,
+    // so most of a tank could go in a 10 h silence unremarked.)
+    const p0 = { t: o.from, lat: o.lat, lng: o.lng, odo: Number.isFinite(o.odoKm) ? o.odoKm * 1000 : null };
+    const p1 = { t: i.lastSeen, lat: i.lat, lng: i.lng, odo: Number.isFinite(i.odometerKm) ? i.odometerKm * 1000 : null };
+    const silentKm = silenceKm(p0, p1);
+    const idleH = silentIdleHours(hours, silentKm);
+    let allowDrop;
+    let allowDropL = null;
+    if (!moved) allowDrop = th.drainParkedMv + margin;
+    else if (hasL) {
+      const norm = fitNorm(this.db.getSetting(`${AUTOCHECK_KEY}:norm:${rec.imei}`, null) || []);
+      const beforeL = this.litersAt(o.mv, cal);
+      allowDropL = burnAllowL({ km: silentKm, idleH, norm, beforeL, tankLiters: cal.tankLiters || null });
+      // the same in mV at this level (the table is not linear), plus the slosh margin
+      allowDrop = o.mv - mvForLitres(Math.max(0, beforeL - allowDropL), cal, o.mv) + margin;
+    } else {
+      allowDrop = th.drainTripMv + th.consumptionMvPerHour * (silentKm / 50 + idleH) * 1.25 + margin;
+    }
+    const allowRise = th.refuelMv + margin;
     const fmt = (x) => (hasL ? `${round(this.litersAt(x, cal), 0)} L` : `${Math.round(x)} mV`);
     const movedText = moved ? (km !== null ? ` (the vehicle moved about ${Math.round(km)} km meanwhile)` : ' (the vehicle moved meanwhile)') : '';
     return {
-      before: o.mv, after: mv, diff: mv - o.mv, allowDrop, allowRise, hasL, fmt, moved,
+      before: o.mv, after: mv, diff: mv - o.mv, allowDrop, allowDropL, allowRise, hasL, fmt, moved, silentKm,
       sentence: `Fuel ${fmt(o.mv)} before, ${fmt(mv)} after${movedText}.`,
     };
   }
@@ -821,6 +853,8 @@ export class Engine {
       ...(long ? { key: `${rec.imei}:offline_fuel:${o.from}` } : {}),
       title: drop ? 'Fuel dropped while tracker was offline' : 'Fuel rose while tracker was offline',
       detail: `No data from ${fmtLocal(o.from, tz)} until ${fmtLocal(i.lastSeen, tz)} (${fmtDuration(i.lastSeen - o.from)}). ${f.sentence}`,
+      // kept like the fuel ledger (db.js KEPT_OFFLINE_FUEL): never pruned
+      ...(f.allowDropL !== null && drop ? { allowL: round(f.allowDropL, 1), silentKm: round(f.silentKm, 1) } : {}),
     }, 'live');
   }
 

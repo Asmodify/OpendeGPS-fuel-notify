@@ -141,6 +141,16 @@ export function silenceKm(p, s) {
 /** What a truck may burn: its own norm (litres a km, litres an idle hour), else the fallback. */
 export const burnRate = (norm) => ({ perKm: Math.min(norm?.perKm ?? FALLBACK_PER_KM, 3), perIdleH: norm?.perIdleH ?? BURN.idle });
 
+/** Idle hours a silence of gapH hours that covered gapKm may be allowed for: the time not
+ *  needed to drive the km at GAP_DRIVE_KMH, at most GAP_IDLE_MAX_H (engine state unknown). */
+export const silentIdleHours = (gapH, gapKm) => Math.min(GAP_IDLE_MAX_H, Math.max(0, gapH - gapKm / GAP_DRIVE_KMH));
+/** The litres a truck may burn over km and idle hours: its own norm (else the fallback) x
+ *  OVER_NORM, plus the thermal allowance (2.5 % of the level before, at least 1 % of the tank). */
+export function burnAllowL({ km, idleH, norm = null, beforeL, tankLiters = null }) {
+  const rate = burnRate(norm);
+  return OVER_NORM * (rate.perKm * km + rate.perIdleH * idleH) + Math.max((beforeL || 0) * 0.025, (tankLiters || 600) * 0.01);
+}
+
 /** GPS silences of GAP_MIN_MS or more inside [from, to): the level at rest before and after,
  *  against the truck's own norm for the km it covered (seen + silent) and the idle hours (seen,
  *  plus at most GAP_IDLE_MAX_H of the silence), x OVER_NORM, plus the thermal allowance. rows
@@ -164,10 +174,9 @@ export function gapCases({ rows, from, to, cal, th, norm = null }) {
     const seenKm = kmOf(rows.filter((r) => r.t >= before.t && r.t <= p.t)) + kmOf(rows.filter((r) => r.t >= s.t && r.t <= after.t));
     const gapKm = silenceKm(p, s);
     const gapH = (s.t - p.t) / HOUR;
-    const silentIdleH = Math.min(GAP_IDLE_MAX_H, Math.max(0, gapH - gapKm / GAP_DRIVE_KMH));
-    const idleH = idleHours(seen) + silentIdleH;
+    const idleH = idleHours(seen) + silentIdleHours(gapH, gapKm);
     const km = seenKm + gapKm;
-    const allow = OVER_NORM * (rate.perKm * km + rate.perIdleH * idleH) + Math.max(before.v * 0.025, tank * 0.01);
+    const allow = burnAllowL({ km, idleH, norm, beforeL: before.v, tankLiters: tank });
     const lost = fell - allow;
     if (!(lost >= GAP_MIN_L)) continue;
     const moved = pos(p) && pos(s) ? distM(p, s) : null;

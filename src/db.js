@@ -75,6 +75,9 @@ const ALERT_COLUMNS = [
 
 /** Alert types that make up the fuel ledger: kept forever, written to the Excel file. */
 export const LEDGER_TYPES = ['refuel', 'fuel_drain'];
+/** Fuel that went or came while the tracker was silent (engine.checkOutageFuel, type 'offline'):
+ *  kept forever like the ledger (2026-12-16: they were pruned with the other alerts at 90 days). */
+export const KEPT_OFFLINE_FUEL = "(type = 'offline' AND title IN ('Fuel dropped while tracker was offline', 'Fuel rose while tracker was offline'))";
 
 const nz = (x) => (x === undefined || (typeof x === 'number' && !Number.isFinite(x)) ? null : x);
 
@@ -130,7 +133,7 @@ export class Store {
       settingsLike: p('SELECT k, v FROM settings WHERE k LIKE ?'),
       pruneLevels: p('DELETE FROM levels WHERE t < ?'),
       // refuels and fuel drains are the permanent fuel ledger: never pruned
-      pruneAlerts: p(`DELETE FROM alerts WHERE t < ? AND type NOT IN (${LEDGER_TYPES.map((x) => `'${x}'`).join(', ')})`),
+      pruneAlerts: p(`DELETE FROM alerts WHERE t < ? AND type NOT IN (${LEDGER_TYPES.map((x) => `'${x}'`).join(', ')}) AND NOT ${KEPT_OFFLINE_FUEL}`),
       ledgerAlerts: p(`SELECT * FROM alerts WHERE type IN (${LEDGER_TYPES.map((x) => `'${x}'`).join(', ')})
         ORDER BY t DESC, id DESC`),
       setReview: p('UPDATE alerts SET verdict = ?, note = ?, reviewed_at = ?, reviewed_by = ?, updated_at = ? WHERE id = ?'),
@@ -165,7 +168,10 @@ export class Store {
         BEGIN SELECT RAISE(ABORT, 'tracker data of the last 30 days cannot be deleted'); END;
       CREATE TRIGGER IF NOT EXISTS fuel_ledger_keep BEFORE DELETE ON alerts
         WHEN OLD.type IN (${LEDGER_TYPES.map((x) => `'${x}'`).join(', ')})
-        BEGIN SELECT RAISE(ABORT, 'refuels and fuel drops cannot be deleted'); END;`);
+        BEGIN SELECT RAISE(ABORT, 'refuels and fuel drops cannot be deleted'); END;
+      CREATE TRIGGER IF NOT EXISTS offline_fuel_keep BEFORE DELETE ON alerts
+        WHEN ${KEPT_OFFLINE_FUEL.replace(/\btype\b/g, 'OLD.type').replace(/\btitle\b/g, 'OLD.title')}
+        BEGIN SELECT RAISE(ABORT, 'fuel changes while the tracker was offline cannot be deleted'); END;`);
     this.db.prepare("INSERT INTO meta (k, v) VALUES ('schema', '2') ON CONFLICT (k) DO UPDATE SET v = excluded.v").run();
   }
 
