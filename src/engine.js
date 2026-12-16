@@ -72,6 +72,31 @@ const bad = (msg) => new HttpError(400, msg);
 const AUTOCHECK_KEY = 'autocheck';
 const RECEIPT_OPINION_DAYS = 50; // receipt shortfalls the officer looks at (a station's list may come a month late)
 const AUTOCHECK_CATCHUP_DAYS = 7;
+const AUTOCHECK_FIRST_H = 1; // first look at day D: D+1 01:00 local
+const AUTOCHECK_FINAL_H = 9; // final judgement of day D: D+1 09:00 local (readings reach D+1 07:00)
+
+/**
+ * Which days the Автомат шалгалт should (re)judge now: [{ day, final }], oldest first. lastRun
+ * is the newest day judged at all, lastFinal the newest judged with the next morning's readings
+ * (both YYYY-MM-DD local, or null). Final runs cover the days after lastFinal up to the newest
+ * ready day (at most AUTOCHECK_CATCHUP_DAYS; before the first final run ever, from lastRun, which
+ * may only have had its first look). Then the first look at the day before, when it is not ready
+ * for the final run yet.
+ */
+export function autoCheckDays({ now, tzOffsetMin, lastRun = null, lastFinal = null }) {
+  const local = now + tzOffsetMin * MIN;
+  const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
+  const shift = (day, k) => dayOf(Date.parse(`${day}T00:00:00Z`) + k * DAY);
+  const finalDay = dayOf(local - DAY - AUTOCHECK_FINAL_H * HOUR);
+  const firstDay = dayOf(local - DAY - AUTOCHECK_FIRST_H * HOUR);
+  const out = [];
+  let from = lastFinal ? shift(lastFinal, 1) : lastRun || shift(finalDay, 1 - AUTOCHECK_CATCHUP_DAYS);
+  const oldest = shift(finalDay, 1 - AUTOCHECK_CATCHUP_DAYS);
+  if (from < oldest) from = oldest;
+  for (let d = from; d <= finalDay; d = shift(d, 1)) out.push({ day: d, final: true });
+  if (firstDay > finalDay && !(lastRun >= firstDay)) out.push({ day: firstDay, final: false });
+  return out;
+}
 
 function hashStr(s) {
   let h = 5381;
@@ -2010,12 +2035,15 @@ export class Engine {
   }
 
   /**
-   * Автомат шалгалт (autocheck.js): once a day, after 01:00 local, the day before. Returns the
-   * number of cases raised, or null when it was not due. `force` runs it for `day` (YYYY-MM-DD,
-   * local) whether due or not (tools, tests).
+   * Автомат шалгалт (autocheck.js). Each day D is judged twice: a first look just after 01:00 on
+   * D+1, and the final one once D+1 09:00 is past, when the readings reach 7 h into D+1 (a night
+   * silence 23:00 - 06:00 has ended and the level after it is known). The final runs go from the
+   * day after the last final one up to the newest ready day, at most AUTOCHECK_CATCHUP_DAYS, so
+   * days missed while the program was down are judged too. Case keys are stable (rule:fromT): a
+   * day judged again never doubles a case, and a person's verdict is never touched. Returns the
+   * number of new cases, or null when nothing was due.
    */
   runAutoCheckIfDue(now = Date.now()) {
-    const local = new Date(now + this.tzOffsetMin * MIN);
     if (!this.historyReady) return null;
     this.auditFalseAlarms(now);
     // once, after the second opinion is switched on: the open cases of the last 7 days get one too
@@ -2025,21 +2053,22 @@ export class Engine {
         .filter((a) => a.verdict === 'unchecked').map((a) => a.key).filter(Boolean);
       if (keys.length) this.officerChain = (this.officerChain || Promise.resolve()).then(() => this.secondOpinions(keys)).catch((e) => log('error', 'Second opinion failed:', e));
     }
-    if (local.getUTCHours() < 1) return null;
-    const day = new Date(now + this.tzOffsetMin * MIN - DAY).toISOString().slice(0, 10);
-    const last = this.db.getSetting(AUTOCHECK_KEY, null);
-    if (last >= day) return null;
-    this.db.setSetting(AUTOCHECK_KEY, day);
-    // the first run ever also checks the week before (the sensor streak needs past days)
-    const days = [];
-    for (let k = last ? 1 : AUTOCHECK_CATCHUP_DAYS; k >= 1; k--) days.push(new Date(now + this.tzOffsetMin * MIN - k * DAY).toISOString().slice(0, 10));
+    const days = autoCheckDays({
+      now, tzOffsetMin: this.tzOffsetMin,
+      lastRun: this.db.getSetting(AUTOCHECK_KEY, null),
+      lastFinal: this.db.getSetting(`${AUTOCHECK_KEY}:final`, null),
+    });
+    if (!days.length) return null;
     let n = 0;
-    for (const d of days) {
+    for (const { day, final } of days) {
       try {
-        n += this.runAutoCheck(d, now);
+        n += this.runAutoCheck(day, now);
       } catch (e) {
-        log('error', `Automatic check of ${d} failed:`, e);
+        log('error', `Automatic check of ${day} failed:`, e);
       }
+      // marked done even when it failed (as before): a broken day must not block the next ones
+      if (!(this.db.getSetting(AUTOCHECK_KEY, null) >= day)) this.db.setSetting(AUTOCHECK_KEY, day);
+      if (final) this.db.setSetting(`${AUTOCHECK_KEY}:final`, day);
     }
     return n;
   }
@@ -2113,11 +2142,16 @@ export class Engine {
       const key = `${c.imei}:auto_check:${c.key ?? `${c.rule}:${c.fromT ?? c.t}`}`;
       const exists = this.db.alertIdByKey(key);
       if (exists) {
-        // a sensor streak goes on: the same case, its text brought up to date
-        const old = parseExtra(this.db.getAlert(exists)?.extra) || {};
+        // a sensor streak goes on, or the day is judged again with the next morning's readings:
+        // the same case, its text brought up to date. A case a person has judged stays as they
+        // saw it; everything else kept in extra (the false-alarm reason and its first person,
+        // the officer's opinion) is kept.
+        const row = this.db.getAlert(exists);
+        if (row?.verdict && row.reviewed_by !== 'officer') continue;
+        const old = parseExtra(row?.extra) || {};
         this.db.updateAlert(exists, {
           detail: `${c.detail}${opinionText(old.officer)}`,
-          extra: JSON.stringify({ rule: c.rule, lostL: c.lostL ?? null, facts: c.facts ?? null, day, ...(old.officer ? { officer: old.officer } : {}) }),
+          extra: JSON.stringify({ ...old, rule: c.rule, lostL: c.lostL ?? null, facts: c.facts ?? null, day }),
         });
         continue;
       }

@@ -1,6 +1,7 @@
-// Автомат шалгалт: the nightly fuel check. Once a day (after 01:00 local) it looks at the day
-// before for every truck and raises an `auto_check` alert for each case the live detector cannot
-// see on its own. Plain rules, no outside service, nothing hidden: a case that may be harmless
+// Автомат шалгалт: the nightly fuel check. After 01:00 local it looks at the day before for every
+// truck, and after 09:00 judges that day again with the morning's readings (a night silence that
+// crosses midnight has ended by then; engine.runAutoCheckIfDue). It raises an `auto_check` alert
+// for each case the live detector cannot see on its own. Plain rules, no outside service, nothing hidden: a case that may be harmless
 // still shows, with a tag, and a person decides.
 //
 //   gap        13  the level after a GPS silence of 45 min or more is lower than the truck's own
