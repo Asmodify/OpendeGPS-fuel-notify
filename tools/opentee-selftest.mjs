@@ -58,6 +58,8 @@ const row = (o) => ({
   check('sensor fault -> FUEL_SENSOR_INVALID, open', sensor?.type === 'FUEL_SENSOR_INVALID' && sensor.status === 'open' && sensor.endedAt === null);
   check('overspeed is sent too', toOpenTeeEvent(row({ type: 'overspeed', severity: 'warning' }), CAL)?.type === 'OVERSPEED');
   check('offline -> GPS_OFFLINE', toOpenTeeEvent(row({ type: 'offline', severity: 'critical', ongoing: 1 }), CAL)?.type === 'GPS_OFFLINE');
+  const auto = toOpenTeeEvent(row({ type: 'auto_check', severity: 'critical', title: 'GPS тасарсны дараа түлш дутуу', extra: JSON.stringify({ rule: 'gap', lostL: 70.4 }) }), CAL);
+  check('Автомат шалгалт case -> AUTO_CHECK with the litres it cannot explain', auto?.type === 'AUTO_CHECK' && auto.deltaLiters === -70.4 && /GPS/.test(auto.detail), auto);
   const mismatch = toOpenTeeEvent(row({ type: 'receipt_mismatch', severity: 'critical', extra: JSON.stringify({ receiptId: 'ot-0b6f1c9e-1111-4222-8333-444455556666', receiptL: 300, missingL: 120.4 }) }), CAL);
   check('receipt mismatch -> RECEIPT_MISMATCH with the Open Tee receipt id and the missing litres',
     mismatch?.type === 'RECEIPT_MISMATCH' && mismatch.receiptId === '0b6f1c9e-1111-4222-8333-444455556666' && mismatch.deltaLiters === -120.4, mismatch);

@@ -31,7 +31,7 @@ import crypto from 'node:crypto';
 import { log, errText, num, round, shortName, clamp } from './util.js';
 import { parseExtra, isPendingDrain, ledgerEntry, litersAt, fuelEventLitres } from './ledger.js';
 import { mnTitle, mnDetail } from './mn.js';
-import { RECEIPTS_KEY, RECEIPTS_MAX } from './receipts.js';
+import { RECEIPTS_KEY, RECEIPTS_KEEP_DAYS, receiptKept, pruneReceipts } from './receipts.js';
 
 const DEFAULT_URL = 'https://api.opendevelopment.mn';
 const PATH = '/api/v1/integrations/fuel-warner/events';
@@ -64,7 +64,7 @@ const UPLOAD_LATE_MS = 18 * 3600 * 1000;
 // result is not sent back (the import already carries its own check). 2026-12-14.
 const RESCAN_KEY = 'opentee.receiptRescanAt';
 const RESCAN_EVERY_MS = 24 * 3600 * 1000;
-const RESCAN_DAYS = 75;
+const RESCAN_DAYS = Math.min(75, RECEIPTS_KEEP_DAYS - 15); // well inside what the receipt list keeps
 const ZERO_UUID = '00000000-0000-0000-0000-000000000000';
 
 /** Warner alert type -> Open Tee fuel event type. Every alert type the warner raises is sent. */
@@ -85,6 +85,10 @@ const TYPE_MAP = {
   receipt_mismatch: 'RECEIPT_MISMATCH',
   drive_rest_soon: 'DRIVE_REST_SOON',
   drive_no_rest: 'DRIVE_NO_REST',
+  // Автомат шалгалт cases (engine.runAutoCheck). The API must list 'AUTO_CHECK' in its accepted
+  // warner types (opendev_server controller/fuelWarner.js WARNER_TYPES, migration 049): an older
+  // API skips them, and they go only once the case changes again or OPENTEE_RESEND=1.
+  auto_check: 'AUTO_CHECK',
 };
 const DRIVE_TYPES = new Set(['drive_rest_soon', 'drive_no_rest']);
 export const OPENTEE_TYPES = Object.keys(TYPE_MAP);
@@ -157,6 +161,11 @@ export function toOpenTeeEvent(row, cal) {
     // the tank before and after the fill the receipt was matched to
     beforeL = num(x.beforeL) === null ? null : round(num(x.beforeL), 1);
     afterL = num(x.afterL) === null ? null : round(num(x.afterL), 1);
+  }
+  // an Автомат шалгалт case: the litres it could not explain, when it names them
+  if (row.type === 'auto_check') {
+    const lost = num(x.lostL);
+    deltaL = lost === null ? null : round(-lost, 1);
   }
   const title = mnTitle(row.title || '');
   const detail = mnDetail(row.detail || '');
@@ -466,6 +475,7 @@ export class OpenTeeLink {
             if (x?.id && !rescanFrom) noTracker.add(String(x.id));
             continue;
           }
+          if (!receiptKept(r, now, this.tzMin())) continue; // older than the list keeps
           if (rescanFrom) {
             if (byId.has(r.id)) continue; // the re-read only adds what the cursor missed
             r.backfill = true;
@@ -480,7 +490,7 @@ export class OpenTeeLink {
           }
           changed = true;
         }
-        if (changed) this.engine.db.setSetting(RECEIPTS_KEY, stored.slice(-RECEIPTS_MAX));
+        if (changed) this.engine.db.setSetting(RECEIPTS_KEY, pruneReceipts(stored, now, this.tzMin()));
       }
       if (body?.cursor && body.cursor !== cursor) {
         cursor = String(body.cursor);

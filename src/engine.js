@@ -7,14 +7,14 @@ import { ledgerEntry, litersAt, fuelPct, amountLitres, fuelEventLitres, isPendin
 import { gpsFault, fuelSensorState, fuelFaultInfo, buildFleetStatusSheets } from './fleetstatus.js';
 import { validPos } from './refuelplaces.js';
 import { meterCheck, CONFIRMS, probeFault } from './meter.js';
-import { gapCases, roomCases, sensorDay, sensorCase, dayBalance, balanceCase, transferCases, afterfillCases, fitNorm, nightSilence, nightlyCase, NORM_MIN_DAYS, NORM_KEEP_DAYS } from './autocheck.js';
+import { gapCases, burnAllowL, silentIdleHours, silenceKm, roomCases, sensorDay, sensorCase, dayBalance, balanceCase, transferCases, afterfillCases, fitNorm, nightSilence, nightlyCase, NORM_MIN_DAYS, NORM_KEEP_DAYS } from './autocheck.js';
 import { mnTitle, mnDetail, mnAlertTypes } from './mn.js';
 import { secondOpinion, opinionText, withoutOpinion, meterLine, officerOn, OFFICER_MONTHLY_MAX, OFFICER_VERDICT_MIN } from './officer.js';
 import { odoStepOk, motionStatsOf, sliceByTime } from './motion.js';
 import { routeOf } from './tracks.js';
 import { RouteGroups } from './routegroups.js';
 import {
-  RECEIPTS_KEY, RECEIPTS_MAX, MISSING_MIN_L, MISSING_MIN_PCT, parseReceiptText, receiptId, refuelsFromRows, matchReceipts, receiptTotals, localMs, receiptDuplicates,
+  RECEIPTS_KEY, RECEIPTS_KEEP_DAYS, receiptKept, pruneReceipts, MISSING_MIN_L, MISSING_MIN_PCT, parseReceiptText, receiptId, refuelsFromRows, matchReceipts, receiptTotals, localMs, receiptDuplicates,
 } from './receipts.js';
 import {
   log, errText, num, int01, clamp, round, fromApiDate, shortName, haversineM, fmtDuration, fmtLocal,
@@ -72,6 +72,44 @@ const bad = (msg) => new HttpError(400, msg);
 const AUTOCHECK_KEY = 'autocheck';
 const RECEIPT_OPINION_DAYS = 50; // receipt shortfalls the officer looks at (a station's list may come a month late)
 const AUTOCHECK_CATCHUP_DAYS = 7;
+const AUTOCHECK_FIRST_H = 1; // first look at day D: D+1 01:00 local
+const AUTOCHECK_FINAL_H = 9; // final judgement of day D: D+1 09:00 local (readings reach D+1 07:00)
+
+/**
+ * Which days the Автомат шалгалт should (re)judge now: [{ day, final }], oldest first. lastRun
+ * is the newest day judged at all, lastFinal the newest judged with the next morning's readings
+ * (both YYYY-MM-DD local, or null). Final runs cover the days after lastFinal up to the newest
+ * ready day (at most AUTOCHECK_CATCHUP_DAYS; before the first final run ever, from lastRun, which
+ * may only have had its first look). Then the first look at the day before, when it is not ready
+ * for the final run yet.
+ */
+export function autoCheckDays({ now, tzOffsetMin, lastRun = null, lastFinal = null }) {
+  const local = now + tzOffsetMin * MIN;
+  const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
+  const shift = (day, k) => dayOf(Date.parse(`${day}T00:00:00Z`) + k * DAY);
+  const finalDay = dayOf(local - DAY - AUTOCHECK_FINAL_H * HOUR);
+  const firstDay = dayOf(local - DAY - AUTOCHECK_FIRST_H * HOUR);
+  const out = [];
+  let from = lastFinal ? shift(lastFinal, 1) : lastRun || shift(finalDay, 1 - AUTOCHECK_CATCHUP_DAYS);
+  const oldest = shift(finalDay, 1 - AUTOCHECK_CATCHUP_DAYS);
+  if (from < oldest) from = oldest;
+  for (let d = from; d <= finalDay; d = shift(d, 1)) out.push({ day: d, final: true });
+  if (firstDay > finalDay && !(lastRun >= firstDay)) out.push({ day: firstDay, final: false });
+  return out;
+}
+
+/** The sensor reading (mV) at which the tank holds `litres` (litersAt inverted by bisection between
+ *  0 and hi, the table being rising). */
+function mvForLitres(litres, cal, hi) {
+  let lo = 0;
+  let top = Math.max(hi, 1);
+  for (let k = 0; k < 40; k++) {
+    const mid = (lo + top) / 2;
+    if (litersAt(mid, cal) < litres) lo = mid;
+    else top = mid;
+  }
+  return (lo + top) / 2;
+}
 
 function hashStr(s) {
   let h = 5381;
@@ -231,22 +269,39 @@ export class Engine {
   }
 
   /** Re-feed recently stored samples so detectors resume where they were before a restart.
-   *  Alerts found again are matched to stored ones by key; nothing new is created. */
-  replay() {
+   *  Only samples the detector had already been given (up to the time saved per truck,
+   *  `pushed:<imei>`) are replayed: alerts found again are matched to stored ones by key and
+   *  nothing new is created. Samples stored but never judged (held after a GPS gap while the
+   *  backlog arrived, when the program stopped) are held again, or - when the newest of them is
+   *  older than HOLD_MAX_MS - judged now in backfill mode, so a drain in them is stored. */
+  replay(now = Date.now()) {
     const t0 = Date.now();
-    const cut = t0 - this.cfg.replayHours * HOUR;
+    const cut = now - this.cfg.replayHours * HOUR;
     let n = 0;
+    let after = 0;
     for (const rec of this.recs.values()) {
       if (!rec.det || rec.lastT == null) continue;
       const start = this.db.replayStart(rec.imei, cut);
       if (start == null) continue;
       const rows = this.db.samplesFrom(rec.imei, start);
-      this.pushSamples(rec, rows, 'replay');
-      n += rows.length;
+      const pushed = Number(this.db.getSetting(`pushed:${rec.imei}`, null));
+      // unknown (saved before this was kept): everything is replayed, as before
+      const k = Number.isFinite(pushed) && pushed > 0 ? rows.findIndex((r) => r.t > pushed) : -1;
+      this.pushSamples(rec, k < 0 ? rows : rows.slice(0, k), 'replay');
+      n += k < 0 ? rows.length : k;
+      if (k < 0) continue;
+      const rest = rows.slice(k);
+      after += rest.length;
+      if (now - rest[rest.length - 1].t < HOLD_MAX_MS && rec.lastPushed) {
+        rec.hold = { from: rec.lastPushed.t, since: now };
+        log('info', `${rec.v.name} (${rec.imei}): ${rest.length} sample(s) after ${fmtLocal(rec.lastPushed.t, this.cfg.timezone)} not judged before the restart - waiting for the tracker's backlog again`);
+      } else {
+        this.pushSamples(rec, rest, 'backfill');
+      }
     }
     this.stats.replaySamples = n;
     this.stats.replayMs = Date.now() - t0;
-    log('info', `Replayed ${n} stored samples for ${this.recs.size} vehicles in ${this.stats.replayMs} ms`);
+    log('info', `Replayed ${n} stored samples for ${this.recs.size} vehicles in ${this.stats.replayMs} ms${after ? `; ${after} not judged before the restart` : ''}`);
   }
 
   allRecs() {
@@ -733,7 +788,7 @@ export class Engine {
     // covers the battery switch cut): the driver's night stop. Unknown ignition and power count
     // as engine on, so such a silence is alerted as before.
     const engineOff = !moving && (i.ign === 0 || (Number.isFinite(i.pwr) && !this.engineOnPower(i.pwr, this.detState(rec)?.runV)));
-    return { from: i.lastSeen, mv, lat: i.lat ?? null, lng: i.lng ?? null, moving, engineOff, alerted: false };
+    return { from: i.lastSeen, mv, lat: i.lat ?? null, lng: i.lng ?? null, odoKm: i.odometerKm ?? null, moving, engineOff, alerted: false };
   }
 
   /** The fuel level across a silence that just ended: before / after, the change and how much
@@ -750,14 +805,33 @@ export class Engine {
     const moved = !known || km > 0.5;
     // the reading now is a single raw sample: more slosh while driving
     const margin = (i.speed ?? 0) >= 3 ? 300 : 0;
-    const allowDrop = (moved ? th.drainTripMv + th.consumptionMvPerHour * hours * 1.5 : th.drainParkedMv) + margin;
-    const allowRise = th.refuelMv + margin;
     const cal = this.vehicleCal(rec.imei);
     const hasL = !!(cal.tankLiters || (Array.isArray(cal.table) && cal.table.length >= 2));
+    // what the silence may have burnt: as the Автомат шалгалт gap rule (autocheck.js gapCases),
+    // the km covered (odometer, else 1.3 x the straight line) at the truck's own norm plus at
+    // most 3 idle hours. (Until 2026-12-16 every silent hour was allowed 1.5 x the hourly burn,
+    // so most of a tank could go in a 10 h silence unremarked.)
+    const p0 = { t: o.from, lat: o.lat, lng: o.lng, odo: Number.isFinite(o.odoKm) ? o.odoKm * 1000 : null };
+    const p1 = { t: i.lastSeen, lat: i.lat, lng: i.lng, odo: Number.isFinite(i.odometerKm) ? i.odometerKm * 1000 : null };
+    const silentKm = silenceKm(p0, p1);
+    const idleH = silentIdleHours(hours, silentKm);
+    let allowDrop;
+    let allowDropL = null;
+    if (!moved) allowDrop = th.drainParkedMv + margin;
+    else if (hasL) {
+      const norm = fitNorm(this.db.getSetting(`${AUTOCHECK_KEY}:norm:${rec.imei}`, null) || []);
+      const beforeL = this.litersAt(o.mv, cal);
+      allowDropL = burnAllowL({ km: silentKm, idleH, norm, beforeL, tankLiters: cal.tankLiters || null });
+      // the same in mV at this level (the table is not linear), plus the slosh margin
+      allowDrop = o.mv - mvForLitres(Math.max(0, beforeL - allowDropL), cal, o.mv) + margin;
+    } else {
+      allowDrop = th.drainTripMv + th.consumptionMvPerHour * (silentKm / 50 + idleH) * 1.25 + margin;
+    }
+    const allowRise = th.refuelMv + margin;
     const fmt = (x) => (hasL ? `${round(this.litersAt(x, cal), 0)} L` : `${Math.round(x)} mV`);
     const movedText = moved ? (km !== null ? ` (the vehicle moved about ${Math.round(km)} km meanwhile)` : ' (the vehicle moved meanwhile)') : '';
     return {
-      before: o.mv, after: mv, diff: mv - o.mv, allowDrop, allowRise, hasL, fmt, moved,
+      before: o.mv, after: mv, diff: mv - o.mv, allowDrop, allowDropL, allowRise, hasL, fmt, moved, silentKm,
       sentence: `Fuel ${fmt(o.mv)} before, ${fmt(mv)} after${movedText}.`,
     };
   }
@@ -779,6 +853,8 @@ export class Engine {
       ...(long ? { key: `${rec.imei}:offline_fuel:${o.from}` } : {}),
       title: drop ? 'Fuel dropped while tracker was offline' : 'Fuel rose while tracker was offline',
       detail: `No data from ${fmtLocal(o.from, tz)} until ${fmtLocal(i.lastSeen, tz)} (${fmtDuration(i.lastSeen - o.from)}). ${f.sentence}`,
+      // kept like the fuel ledger (db.js KEPT_OFFLINE_FUEL): never pruned
+      ...(f.allowDropL !== null && drop ? { allowL: round(f.allowDropL, 1), silentKm: round(f.silentKm, 1) } : {}),
     }, 'live');
   }
 
@@ -912,6 +988,15 @@ export class Engine {
       }
     } finally {
       rec.mode = 'live';
+      // how far this truck's samples were judged, so a restart replays only those (replay())
+      if (mode !== 'replay' && rec.detT > (rec.savedDetT ?? -Infinity)) {
+        try {
+          this.db.setSetting(`pushed:${rec.imei}`, rec.detT);
+          rec.savedDetT = rec.detT;
+        } catch (e) {
+          log('error', 'Saving the judged-up-to time failed:', e);
+        }
+      }
     }
   }
 
@@ -1264,10 +1349,11 @@ export class Engine {
   }
 
   receiptResults(now = Date.now(), refuelRows = null) {
-    // a late-read import row that repeats a receipt already here is the same fill: left out
-    const dups = receiptDuplicates(this.receiptsStored());
-    const list = this.receiptsStored().filter((r) => !dups.has(r.id));
-    if (!list.length) return [];
+    const stored = this.receiptsStored();
+    if (!stored.length) {
+      this.receiptDups = { sure: new Map(), maybe: new Map() };
+      return [];
+    }
     let rows = refuelRows;
     if (!rows) {
       try {
@@ -1277,7 +1363,15 @@ export class Engine {
         rows = [];
       }
     }
-    return matchReceipts(list, refuelsFromRows(rows), {
+    const refuels = refuelsFromRows(rows);
+    // a late-read import row that repeats a receipt already here and the same one refuel is the
+    // same fill: left out. One that only looks like it (a second refuel, or none) stays counted,
+    // marked for a person.
+    const dups = receiptDuplicates(stored, { refuels, tzMin: this.tzOffsetMin });
+    this.receiptDups = dups;
+    const list = stored.filter((r) => !dups.sure.has(r.id)).map((r) => (dups.maybe.has(r.id) ? { ...r, maybeDuplicateOf: dups.maybe.get(r.id) } : r));
+    if (!list.length) return [];
+    return matchReceipts(list, refuels, {
       calFor: (imei) => this.vehicleCal(imei),
       hasFuel: (imei) => this.recs.get(imei)?.v.hasFuel ?? true,
       tzMin: this.tzOffsetMin, now, dataFrom: this.receiptDataFrom(), hasData: this.receiptHasData(),
@@ -1296,19 +1390,22 @@ export class Engine {
     if (body.text.length > 2_000_000) throw bad('Нэг удаад хэт их текст байна');
     const vehicles = [...this.recs.values()].map((r) => ({ imei: r.imei, name: r.v.name, shortName: shortName(r.v.name), plate: r.info.plate }));
     const { rows, skipped } = parseReceiptText(body.text, vehicles);
-    const stored = this.receiptsStored();
+    const before = this.receiptsStored();
+    // receipts dated more than RECEIPTS_KEEP_DAYS back leave the list (no count cap: a paste
+    // never fails for a full list)
+    const stored = pruneReceipts(before, now, this.tzOffsetMin);
     const ids = new Set(stored.map((r) => r.id));
     let added = 0;
     let duplicates = 0;
     for (const r of rows) {
       const id = receiptId(r);
       if (ids.has(id)) { duplicates++; continue; }
+      if (!receiptKept(r, now, this.tzOffsetMin)) { skipped.push({ line: r.line, text: `${r.vehicle} ${r.date} ${r.litres}`, reason: `older than ${RECEIPTS_KEEP_DAYS} days` }); continue; }
       ids.add(id);
       stored.push({ id, imei: r.imei, vehicle: r.vehicle, date: r.date, ...(r.dateTo ? { dateTo: r.dateTo } : {}), time: r.time, litres: r.litres, addedAt: now });
       added++;
     }
-    if (stored.length > RECEIPTS_MAX) throw bad(`Хамгийн ихдээ ${RECEIPTS_MAX} баримт хадгална; эхлээд хуучныг нь устгана уу`);
-    if (added) {
+    if (added || stored.length !== before.length) {
       this.db.setSetting(RECEIPTS_KEY, stored);
       this.ledger?.touch('receipts');
       // found on import: shown in the result right away, recorded without pop-ups
@@ -1336,9 +1433,11 @@ export class Engine {
   checkReceipts(now = Date.now(), mode = 'live') {
     this.rcCache = null; // runs after every poll and import: new refuels / receipts change the matches
     if (!this.receiptsStored().length) return;
-    // an alert raised for a late-read import row before it was known to repeat a receipt: closed
-    // as a double (info, not counted, not judged), unless a person already marked it
-    for (const [dupId, ofId] of receiptDuplicates(this.receiptsStored())) {
+    const results = this.receiptResults(now);
+    const { sure, maybe } = this.receiptDups || { sure: new Map(), maybe: new Map() };
+    // an alert raised for a late-read import row before it was known to repeat a receipt and its
+    // refuel: closed as a double (info, not counted, not judged), unless a person already marked it
+    for (const [dupId, ofId] of sure) {
       const id = this.db.alertIdByKey(`receipt:${dupId}`);
       const row = id && this.db.getAlert(id);
       if (!row || row.verdict || row.severity === 'info') continue;
@@ -1347,13 +1446,13 @@ export class Engine {
         severity: 'info',
         title: `Давхар баримт: ${row.title}`,
         detail: `Энэ баримт өөр баримттай давхардсан (нэг цэнэглэлт). ${withoutOpinion(row.detail)}`,
-        extra: JSON.stringify({ ...x, duplicateOf: ofId }),
+        extra: JSON.stringify({ ...x, duplicateOf: ofId, severityBefore: row.severity }),
       });
       this.alertsChangedForSummary();
     }
     const tz = this.cfg.timezone;
     const fmt = (x) => `${Math.round(x)} L`;
-    for (const r of this.receiptResults(now)) {
+    for (const r of results) {
       try {
         // a receipt dated more than 3 days back (a late import): saved, not notified
         const rMode = mode === 'live' && localMs(r.dateTo || r.date, null, this.tzOffsetMin) < now - 3 * DAY ? 'backfill' : mode;
@@ -1380,6 +1479,30 @@ export class Engine {
         }
       } catch (e) {
         log('error', 'Checking a fuel receipt failed:', e);
+      }
+    }
+    const byId = new Map(this.receiptsStored().map((r) => [r.id, r]));
+    // closed as a double by the older rule (similar litres alone) but not sure now: opened again,
+    // and every such pair is marked for a person
+    for (const [dupId, ofId] of maybe) {
+      const id = this.db.alertIdByKey(`receipt:${dupId}`);
+      const row = id && this.db.getAlert(id);
+      if (!row) continue;
+      const x = parseExtra(row.extra) || {};
+      const o = byId.get(ofId);
+      const note = `Өөр баримттай (${o ? `${o.date}, ${Math.round(o.litres)} л` : ofId}) давхардсан байж магадгүй. Нэг цэнэглэлт гэж батлагдаагүй тул тооцоонд үлдсэн: шалгана уу. `;
+      if (row.severity === 'info' && x.duplicateOf && !row.verdict) {
+        const { duplicateOf, severityBefore, ...rest } = x;
+        this.db.updateAlert(id, {
+          severity: severityBefore || (x.missingL !== undefined ? 'critical' : 'warning'),
+          title: String(row.title).replace(/^Давхар баримт: /, ''),
+          detail: `${note}${String(row.detail).replace(/^Энэ баримт өөр баримттай давхардсан \(нэг цэнэглэлт\)\. /, '')}`,
+          extra: JSON.stringify({ ...rest, maybeDuplicateOf: ofId }),
+        });
+        this.alertsChangedForSummary();
+      } else if (!x.maybeDuplicateOf && !row.verdict) {
+        this.db.updateAlert(id, { detail: `${note}${row.detail}`, extra: JSON.stringify({ ...x, maybeDuplicateOf: ofId }) });
+        this.alertsChangedForSummary();
       }
     }
   }
@@ -2010,12 +2133,15 @@ export class Engine {
   }
 
   /**
-   * Автомат шалгалт (autocheck.js): once a day, after 01:00 local, the day before. Returns the
-   * number of cases raised, or null when it was not due. `force` runs it for `day` (YYYY-MM-DD,
-   * local) whether due or not (tools, tests).
+   * Автомат шалгалт (autocheck.js). Each day D is judged twice: a first look just after 01:00 on
+   * D+1, and the final one once D+1 09:00 is past, when the readings reach 7 h into D+1 (a night
+   * silence 23:00 - 06:00 has ended and the level after it is known). The final runs go from the
+   * day after the last final one up to the newest ready day, at most AUTOCHECK_CATCHUP_DAYS, so
+   * days missed while the program was down are judged too. Case keys are stable (rule:fromT): a
+   * day judged again never doubles a case, and a person's verdict is never touched. Returns the
+   * number of new cases, or null when nothing was due.
    */
   runAutoCheckIfDue(now = Date.now()) {
-    const local = new Date(now + this.tzOffsetMin * MIN);
     if (!this.historyReady) return null;
     this.auditFalseAlarms(now);
     // once, after the second opinion is switched on: the open cases of the last 7 days get one too
@@ -2025,21 +2151,22 @@ export class Engine {
         .filter((a) => a.verdict === 'unchecked').map((a) => a.key).filter(Boolean);
       if (keys.length) this.officerChain = (this.officerChain || Promise.resolve()).then(() => this.secondOpinions(keys)).catch((e) => log('error', 'Second opinion failed:', e));
     }
-    if (local.getUTCHours() < 1) return null;
-    const day = new Date(now + this.tzOffsetMin * MIN - DAY).toISOString().slice(0, 10);
-    const last = this.db.getSetting(AUTOCHECK_KEY, null);
-    if (last >= day) return null;
-    this.db.setSetting(AUTOCHECK_KEY, day);
-    // the first run ever also checks the week before (the sensor streak needs past days)
-    const days = [];
-    for (let k = last ? 1 : AUTOCHECK_CATCHUP_DAYS; k >= 1; k--) days.push(new Date(now + this.tzOffsetMin * MIN - k * DAY).toISOString().slice(0, 10));
+    const days = autoCheckDays({
+      now, tzOffsetMin: this.tzOffsetMin,
+      lastRun: this.db.getSetting(AUTOCHECK_KEY, null),
+      lastFinal: this.db.getSetting(`${AUTOCHECK_KEY}:final`, null),
+    });
+    if (!days.length) return null;
     let n = 0;
-    for (const d of days) {
+    for (const { day, final } of days) {
       try {
-        n += this.runAutoCheck(d, now);
+        n += this.runAutoCheck(day, now);
       } catch (e) {
-        log('error', `Automatic check of ${d} failed:`, e);
+        log('error', `Automatic check of ${day} failed:`, e);
       }
+      // marked done even when it failed (as before): a broken day must not block the next ones
+      if (!(this.db.getSetting(AUTOCHECK_KEY, null) >= day)) this.db.setSetting(AUTOCHECK_KEY, day);
+      if (final) this.db.setSetting(`${AUTOCHECK_KEY}:final`, day);
     }
     return n;
   }
@@ -2113,11 +2240,16 @@ export class Engine {
       const key = `${c.imei}:auto_check:${c.key ?? `${c.rule}:${c.fromT ?? c.t}`}`;
       const exists = this.db.alertIdByKey(key);
       if (exists) {
-        // a sensor streak goes on: the same case, its text brought up to date
-        const old = parseExtra(this.db.getAlert(exists)?.extra) || {};
+        // a sensor streak goes on, or the day is judged again with the next morning's readings:
+        // the same case, its text brought up to date. A case a person has judged stays as they
+        // saw it; everything else kept in extra (the false-alarm reason and its first person,
+        // the officer's opinion) is kept.
+        const row = this.db.getAlert(exists);
+        if (row?.verdict && row.reviewed_by !== 'officer') continue;
+        const old = parseExtra(row?.extra) || {};
         this.db.updateAlert(exists, {
           detail: `${c.detail}${opinionText(old.officer)}`,
-          extra: JSON.stringify({ rule: c.rule, lostL: c.lostL ?? null, facts: c.facts ?? null, day, ...(old.officer ? { officer: old.officer } : {}) }),
+          extra: JSON.stringify({ ...old, rule: c.rule, lostL: c.lostL ?? null, facts: c.facts ?? null, day }),
         });
         continue;
       }

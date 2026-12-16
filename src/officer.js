@@ -53,7 +53,9 @@ Earlier verdicts of the company's people, with their notes, are given when there
 let client = null;
 function getClient() {
   if (!officerOn()) return null;
-  if (!client) client = new Anthropic({ timeout: 180_000, maxRetries: 2 });
+  // no SDK retries: each call counts once against the month's cap (engine.secondOpinions), and
+  // a retry would be a second paid call the cap never saw. A failed case waits for a restart.
+  if (!client) client = new Anthropic({ timeout: 180_000, maxRetries: 0 });
   return client;
 }
 

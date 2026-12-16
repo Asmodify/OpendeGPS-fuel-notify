@@ -24,7 +24,14 @@ if (cfg.calibrationsError) log('warn', cfg.calibrationsError);
 log('info', `Tank calibration tables loaded for ${Object.keys(cfg.calibrations || {}).length} vehicles`);
 if (!cfg.apiKey) log('warn', 'No GPS API key (set GPS_API_KEY, or put {"apiKey": "..."} in config.local.json) - the GPS server cannot be polled.');
 
-process.on('uncaughtException', (e) => log('error', 'Unexpected error (continuing):', e));
+// An unexpected error leaves the program in an unknown state: stop and let Docker start it again
+// (docker-compose.yml: restart: unless-stopped). Nothing is lost by that: samples not judged yet
+// are picked up again on start (engine.replay, the judged-up-to time kept per truck).
+process.on('uncaughtException', (e) => {
+  log('error', 'Unexpected error (stopping, to be restarted):', e);
+  setTimeout(() => process.exit(1), 10000);
+  Promise.resolve().then(() => shutdown(1, 'unexpected error')).catch(() => process.exit(1));
+});
 process.on('unhandledRejection', (e) => log('error', 'Unhandled promise rejection (continuing):', e));
 
 let db;

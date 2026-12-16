@@ -1,6 +1,7 @@
-// Автомат шалгалт: the nightly fuel check. Once a day (after 01:00 local) it looks at the day
-// before for every truck and raises an `auto_check` alert for each case the live detector cannot
-// see on its own. Plain rules, no outside service, nothing hidden: a case that may be harmless
+// Автомат шалгалт: the nightly fuel check. After 01:00 local it looks at the day before for every
+// truck, and after 09:00 judges that day again with the morning's readings (a night silence that
+// crosses midnight has ended by then; engine.runAutoCheckIfDue). It raises an `auto_check` alert
+// for each case the live detector cannot see on its own. Plain rules, no outside service, nothing hidden: a case that may be harmless
 // still shows, with a tag, and a person decides.
 //
 //   gap        13  the level after a GPS silence of 45 min or more is lower than the truck's own
@@ -140,6 +141,16 @@ export function silenceKm(p, s) {
 /** What a truck may burn: its own norm (litres a km, litres an idle hour), else the fallback. */
 export const burnRate = (norm) => ({ perKm: Math.min(norm?.perKm ?? FALLBACK_PER_KM, 3), perIdleH: norm?.perIdleH ?? BURN.idle });
 
+/** Idle hours a silence of gapH hours that covered gapKm may be allowed for: the time not
+ *  needed to drive the km at GAP_DRIVE_KMH, at most GAP_IDLE_MAX_H (engine state unknown). */
+export const silentIdleHours = (gapH, gapKm) => Math.min(GAP_IDLE_MAX_H, Math.max(0, gapH - gapKm / GAP_DRIVE_KMH));
+/** The litres a truck may burn over km and idle hours: its own norm (else the fallback) x
+ *  OVER_NORM, plus the thermal allowance (2.5 % of the level before, at least 1 % of the tank). */
+export function burnAllowL({ km, idleH, norm = null, beforeL, tankLiters = null }) {
+  const rate = burnRate(norm);
+  return OVER_NORM * (rate.perKm * km + rate.perIdleH * idleH) + Math.max((beforeL || 0) * 0.025, (tankLiters || 600) * 0.01);
+}
+
 /** GPS silences of GAP_MIN_MS or more inside [from, to): the level at rest before and after,
  *  against the truck's own norm for the km it covered (seen + silent) and the idle hours (seen,
  *  plus at most GAP_IDLE_MAX_H of the silence), x OVER_NORM, plus the thermal allowance. rows
@@ -163,10 +174,9 @@ export function gapCases({ rows, from, to, cal, th, norm = null }) {
     const seenKm = kmOf(rows.filter((r) => r.t >= before.t && r.t <= p.t)) + kmOf(rows.filter((r) => r.t >= s.t && r.t <= after.t));
     const gapKm = silenceKm(p, s);
     const gapH = (s.t - p.t) / HOUR;
-    const silentIdleH = Math.min(GAP_IDLE_MAX_H, Math.max(0, gapH - gapKm / GAP_DRIVE_KMH));
-    const idleH = idleHours(seen) + silentIdleH;
+    const idleH = idleHours(seen) + silentIdleHours(gapH, gapKm);
     const km = seenKm + gapKm;
-    const allow = OVER_NORM * (rate.perKm * km + rate.perIdleH * idleH) + Math.max(before.v * 0.025, tank * 0.01);
+    const allow = burnAllowL({ km, idleH, norm, beforeL: before.v, tankLiters: tank });
     const lost = fell - allow;
     if (!(lost >= GAP_MIN_L)) continue;
     const moved = pos(p) && pos(s) ? distM(p, s) : null;
