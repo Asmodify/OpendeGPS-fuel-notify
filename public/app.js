@@ -144,6 +144,12 @@ function pick(o, keys) {
   return out;
 }
 const now = () => Date.now() + S.skew;
+// days are the fleet's days (UTC+8, from /api/meta), whatever zone the browser is in
+const tzMs = () => (isNum(S.meta.tzOffsetMinutes) ? S.meta.tzOffsetMinutes : 480) * 60e3;
+/** 'YYYY-MM-DD' of the fleet's day at ms. */
+const isoDay = (ms) => new Date(ms + tzMs()).toISOString().slice(0, 10);
+/** The start (ms) of the fleet's day 'YYYY-MM-DD'. */
+const dayStartMs = (day) => Date.parse(`${day}T00:00:00Z`) - tzMs();
 const typeInfo = (t) => S.meta.alertTypes?.[t] || FALLBACK_TYPES[t] || { severity: 'warning', label: String(t || 'Анхааруулга').replace(/_/g, ' ') };
 const typeLabel = (t) => typeInfo(t).label;
 const shortName = (n) => String(n ?? '').replace(/\s*\/?\s*Түлш(?:ний)?\s+мэдрэгчтэй\s*\/?\s*/giu, ' ').trim();
@@ -546,6 +552,7 @@ async function loadMeta() {
     if (m && (m.mode === 'cloud' || m.mode === 'local')) S.mode = m.mode;
     if (m) S.auth = !!m.auth;
     if (m && m.features && typeof m.features === 'object') S.features = { ...S.features, ...m.features };
+    if (m && isNum(m.tzOffsetMinutes)) S.meta.tzOffsetMinutes = Number(m.tzOffsetMinutes);
     if (m && isNum(m.serverTimeMs)) S.skew = Number(m.serverTimeMs) - Date.now();
     if (Math.abs(S.skew) < 5000) S.skew = 0;
     markServer(true);
@@ -1288,7 +1295,7 @@ async function loadTrails(force = false) {
   const h = S.map.trail === 'day' ? `day:${trailDayValue()}` : Number(S.map.trail) || 0;
   if (!h) { S.trails = null; drawTrails(); renderMapList(); return; }
   if (!force && S.trails?.hours === h && Date.now() - S.trails.loadedAt < 5 * 60e3) { drawTrails(); return; }
-  const q = S.map.trail === 'day' ? `dayFrom=${new Date(`${trailDayValue()}T00:00:00`).getTime()}` : `hours=${h}`;
+  const q = S.map.trail === 'day' ? `dayFrom=${dayStartMs(trailDayValue())}` : `hours=${h}`;
   const req = ++trailReq;
   const sel = $('#map-trail');
   sel?.classList.add('loading');
@@ -1308,9 +1315,7 @@ async function loadTrails(force = false) {
 }
 /** The chosen day for 'Өдөр': today unless another day was picked. */
 function trailDayValue() {
-  if (S.map.trailDay) return S.map.trailDay;
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return S.map.trailDay || isoDay(now());
 }
 function drawTrails(shown = null) {
   if (!S.trailLayer) return;
@@ -1758,9 +1763,6 @@ const meterText = (m) => {
   const lv = isNum(m.before) && isNum(m.after) && m.unit === 'L' ? ` · ${fmtNum(m.before, 0)} → ${fmtNum(m.after, 0)} л` : '';
   return `${METER_LABEL[m.verdict] || m.verdict}${lv}`;
 };
-const p2d = (n) => String(n).padStart(2, '0');
-const isoDay = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${p2d(d.getMonth() + 1)}-${p2d(d.getDate())}`; };
-const dayStartMs = (day) => new Date(`${day}T00:00:00`).getTime();
 const evidenceUrl = (ids) => `evidence.html#ids=${ids.join(',')}`;
 function evDefaults() {
   const saved = pick(loadView('evidenceFilters.v2', {}), ['imei', 'group', 'types', 'verdict', 'minL', 'days']);
@@ -2342,9 +2344,7 @@ function exportCsv() {
       f(x.rate), f(x.fuelKm), x.usedMv === null ? '' : x.noUse ? 'үгүй' : x.partial ? 'хэсэгчлэн' : x.stuck ? 'шалгах' : 'тийм',
       f(x.refuelL), f(x.refuelMv, 0), f(x.drainL), f(x.drainMv, 0), ...types.map((t) => x.counts[t] || 0)].map(csvCell).join(','));
   }
-  const d = new Date();
-  const pad = (n) => String(n).padStart(2, '0');
-  downloadText(`түлшний-тайлан-${r.hours === 24 ? '24ц' : `${Math.round(r.hours / 24)}хоног`}-${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.csv`, '﻿' + lines.join('\r\n'));
+  downloadText(`түлшний-тайлан-${r.hours === 24 ? '24ц' : `${Math.round(r.hours / 24)}хоног`}-${isoDay(now())}.csv`, '﻿' + lines.join('\r\n'));
 }
 
 // ---------------------------------------------------------------- SETTINGS view

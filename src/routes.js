@@ -326,6 +326,7 @@ export function createHandler({ cfg, engine, poller, notifier, hub, ledger, look
         groups: engine.groups(),
         serverTimeMs: Date.now(),
         timezone: cfg.timezone,
+        tzOffsetMinutes: engine.tzOffsetMin ?? 480, // the fleet's day (UTC+8), not the browser's
         severities: ['critical', 'warning', 'info'],
         // the cloud version (api/) answers mode 'cloud' with all features false
         mode: 'local',
