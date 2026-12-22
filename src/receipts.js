@@ -216,9 +216,11 @@ export function matchReceipts(receipts, refuels, { calFor, hasFuel = () => true,
       before: before === null ? null : round1(before), after: after === null ? null : round1(after), wentIn: round1(wentIn),
     };
     res.missing = round1(r.litres - wentIn);
-    if (before !== null && Number.isFinite(cal.tankLiters)) {
+    // the truck's real tank size when known, otherwise the top of its litre table
+    const tank = Number.isFinite(cal.capacityLiters) ? cal.capacityLiters : cal.tankLiters;
+    if (before !== null && Number.isFinite(tank)) {
       // the tank holds at least what it reached in this fill-up (full tanks read past the table)
-      res.room = round1(Math.max(cal.tankLiters, after ?? 0) - before);
+      res.room = round1(Math.max(tank, after ?? 0) - before);
       res.nofit = r.litres > res.room + 5;
     }
     if (res.missing >= Math.max(MISSING_MIN_L, (r.litres * MISSING_MIN_PCT) / 100)) res.status = 'short';

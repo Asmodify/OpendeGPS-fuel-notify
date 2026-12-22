@@ -192,11 +192,15 @@ export function loadConfig(env = process.env) {
 }
 
 /**
- * calibrations.json: { tables: { name: [[mV, litres], ...] }, vehicles: { imei: { table: name } } }
- * Returns { vehicles: { imei: { emptyMv, fullMv, tankLiters, table } }, error }. The linear
+ * calibrations.json: { tables: { name: [[mV, litres], ...] }, vehicles: { imei: { table: name, capacityLiters? } } }
+ * Returns { vehicles: { imei: { emptyMv, fullMv, tankLiters, table, capacityLiters? } }, error }. The linear
  * emptyMv/fullMv/tankLiters come from the table's first and last points; `table` is kept for
- * exact litre conversion.
+ * exact litre conversion. capacityLiters is the truck's real tank size (Open Teever truck page);
+ * it only decides how much a receipt can fit, litres still come from the table.
  */
+const CAPACITY_MIN_L = 50;
+const CAPACITY_MAX_L = 1500;
+
 export function loadCalibrations(file) {
   const out = { vehicles: {}, error: null };
   if (!file || !fs.existsSync(file)) return out;
@@ -220,6 +224,8 @@ export function loadCalibrations(file) {
         tankLiters: Math.max(...pts.map((p) => p[1])),
         table: pts,
       };
+      const cap = Number(v.capacityLiters);
+      if (Number.isInteger(cap) && cap >= CAPACITY_MIN_L && cap <= CAPACITY_MAX_L) out.vehicles[String(imei)].capacityLiters = cap;
     }
   } catch (e) {
     out.error = `Cannot read ${file}: ${e.message}`;
