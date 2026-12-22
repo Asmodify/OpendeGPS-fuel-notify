@@ -2,6 +2,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { HttpError } from './engine.js';
 import { fleetStatusXlsxOpts } from './fleetstatus.js';
 import { ALERTS_EXPORT_MAX, alertFilterFromQuery, alertsXlsxName, alertsXlsxOpts, buildAlertSheets } from './alertsxlsx.js';
@@ -37,16 +38,30 @@ const PLACEHOLDER = `<!doctype html><meta charset="utf-8"><title>Fuel Tank Warne
 <p>The server is running, but the dashboard files (public/index.html) are missing.</p>
 <p>API: <a href="/api/vehicles">/api/vehicles</a> &middot; <a href="/api/alerts">/api/alerts</a> &middot; <a href="/api/status">/api/status</a></p></body>`;
 
+const acceptsGzip = (req) => /\bgzip\b/.test(String(req?.headers?.['accept-encoding'] || ''));
+
 function send(res, status, body, headers = {}) {
-  const data = Buffer.from(JSON.stringify(body));
+  let data = Buffer.from(JSON.stringify(body));
+  const extra = {};
+  // big answers (vehicles, alerts, tracks) go gzipped: several times smaller over the phone network
+  if (data.length > 8192 && acceptsGzip(res.req)) {
+    data = zlib.gzipSync(data, { level: 6 });
+    extra['content-encoding'] = 'gzip';
+    extra.vary = 'Accept-Encoding';
+  }
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': data.length,
     'cache-control': 'no-store',
+    ...extra,
     ...headers,
   });
   res.end(data);
 }
+
+// gzipped copies of the dashboard's text files, rebuilt when the file changes
+const gzCache = new Map();
+const GZ_TYPES = new Set(['.js', '.css', '.html', '.svg', '.json']);
 
 async function readJson(req, limit = 1024 * 1024) {
   const chunks = [];
@@ -80,6 +95,7 @@ const SESSION_DAYS = 30;
 const SSO_DAYS = 15;
 const LOGIN_MAX_FAILS = 10; // per IP within LOGIN_WINDOW_MS
 const LOGIN_WINDOW_MS = 15 * 60e3;
+const LOGIN_IPS_MAX = 10000; // addresses with failed sign-ins remembered (the oldest go first)
 const digest = (x) => crypto.createHash('sha256').update(String(x)).digest();
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const sameSecret = (a, b) => typeof a === 'string' && typeof b === 'string' && !!a && !!b && crypto.timingSafeEqual(digest(a), digest(b));
@@ -92,7 +108,7 @@ function cookieOf(req, name) {
   return null;
 }
 
-function makeAuth(cfg) {
+export function makeAuth(cfg) {
   const password = cfg.dashboardPassword;
   if (!password) return null;
   const secret = cfg.sessionSecret || crypto.randomBytes(32).toString('hex'); // (sessions end on restart)
@@ -106,8 +122,11 @@ function makeAuth(cfg) {
   };
   const fail = (ip, list, now) => {
     list.push(now);
+    // newest last (a Map keeps insertion order); when full, the address that failed longest
+    // ago is forgotten, never all of them (clearing everything let one flood reset the count)
+    fails.delete(ip);
     fails.set(ip, list);
-    if (fails.size > 10000) fails.clear();
+    while (fails.size > LOGIN_IPS_MAX) fails.delete(fails.keys().next().value);
   };
   return {
     cookie: (value, maxAge) => `${COOKIE}=${value}; Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure}`,
@@ -193,10 +212,13 @@ export async function staffStillAllowed(settings, id, fetchFn = fetch) {
   }
 }
 
-function clientIp(req, trustProxy) {
+/** The client's address. Behind the proxy (TRUST_PROXY) the right-most X-Forwarded-For entry:
+ *  the one our proxy added. The left ones come from the client and can be anything (the first
+ *  one let each try claim a new address and slip past the sign-in limit). */
+export function clientIp(req, trustProxy) {
   if (trustProxy) {
-    const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-    if (xff) return xff;
+    const xff = String(req.headers['x-forwarded-for'] || '').split(',').map((x) => x.trim()).filter(Boolean);
+    if (xff.length) return xff[xff.length - 1];
   }
   return req.socket?.remoteAddress || 'unknown';
 }
@@ -270,6 +292,7 @@ export function createHandler({ cfg, engine, poller, notifier, hub, ledger, look
       throw new HttpError(400, 'bad path');
     }
 
+    let who = 'password'; // who gives a verdict: the admin web user, else the shared password
     if (auth) {
       if (m === 'POST' && p === '/api/login') {
         const body = await readJson(req, 4096);
@@ -294,6 +317,7 @@ export function createHandler({ cfg, engine, poller, notifier, hub, ledger, look
         if (access) session.readOnly = access.readOnly;
       }
       if (session.readOnly && m !== 'GET' && m !== 'HEAD') throw new HttpError(403, 'Нягтлан зөвхөн харах эрхтэй');
+      if (session.userId) who = String(session.userId);
     }
 
     if (m === 'GET' && p === '/api/meta') {
@@ -302,6 +326,7 @@ export function createHandler({ cfg, engine, poller, notifier, hub, ledger, look
         groups: engine.groups(),
         serverTimeMs: Date.now(),
         timezone: cfg.timezone,
+        tzOffsetMinutes: engine.tzOffsetMin ?? 480, // the fleet's day (UTC+8), not the browser's
         severities: ['critical', 'warning', 'info'],
         // the cloud version (api/) answers mode 'cloud' with all features false
         mode: 'local',
@@ -385,7 +410,7 @@ export function createHandler({ cfg, engine, poller, notifier, hub, ledger, look
         return send(res, 200, view);
       }
       if (m === 'PUT' && seg[2] === 'review' && seg.length === 3) {
-        const view = engine.reviewAlert(id, await readJson(req, 16 * 1024));
+        const view = engine.reviewAlert(id, await readJson(req, 16 * 1024), who);
         if (!view) throw new HttpError(404, 'Анхааруулга олдсонгүй');
         return send(res, 200, view);
       }
@@ -487,12 +512,29 @@ export function createHandler({ cfg, engine, poller, notifier, hub, ledger, look
       res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
       return res.end('Not found');
     }
-    res.writeHead(200, {
-      'content-type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
-      'content-length': st.size,
+    const ext = path.extname(file).toLowerCase();
+    // no-cache + ETag: the browser keeps its copy and asks; unchanged files answer 304 with no body
+    const etag = `"${st.size.toString(36)}-${Math.round(st.mtimeMs).toString(36)}"`;
+    if (req.headers['if-none-match'] === etag) {
+      res.writeHead(304, { etag, 'cache-control': 'no-cache' });
+      return res.end();
+    }
+    const head = {
+      'content-type': MIME[ext] || 'application/octet-stream',
       'cache-control': 'no-cache',
+      etag,
       'x-content-type-options': 'nosniff',
-    });
+    };
+    if (GZ_TYPES.has(ext) && st.size > 1024 && acceptsGzip(req)) {
+      let gz = gzCache.get(file);
+      if (!gz || gz.etag !== etag) {
+        gz = { etag, data: zlib.gzipSync(fs.readFileSync(file), { level: 9 }) };
+        gzCache.set(file, gz);
+      }
+      res.writeHead(200, { ...head, 'content-encoding': 'gzip', vary: 'Accept-Encoding', 'content-length': gz.data.length });
+      return res.end(req.method === 'HEAD' ? undefined : gz.data);
+    }
+    res.writeHead(200, { ...head, 'content-length': st.size });
     if (req.method === 'HEAD') return res.end();
     const stream = fs.createReadStream(file);
     stream.on('error', () => res.destroy());

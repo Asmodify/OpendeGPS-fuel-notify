@@ -70,10 +70,14 @@ const ALERT_COLUMNS = [
   ['verdict', 'TEXT'], // null = unchecked | 'confirmed' | 'false_alarm'
   ['note', 'TEXT'],
   ['reviewed_at', 'INTEGER'],
+  ['reviewed_by', 'TEXT'], // who gave the verdict: null = a person | 'officer' = Автомат шалгалт
 ];
 
 /** Alert types that make up the fuel ledger: kept forever, written to the Excel file. */
 export const LEDGER_TYPES = ['refuel', 'fuel_drain'];
+/** Fuel that went or came while the tracker was silent (engine.checkOutageFuel, type 'offline'):
+ *  kept forever like the ledger (2026-12-16: they were pruned with the other alerts at 90 days). */
+export const KEPT_OFFLINE_FUEL = "(type = 'offline' AND title IN ('Fuel dropped while tracker was offline', 'Fuel rose while tracker was offline'))";
 
 const nz = (x) => (x === undefined || (typeof x === 'number' && !Number.isFinite(x)) ? null : x);
 
@@ -115,7 +119,7 @@ export class Store {
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?)`),
       alertIdByKey: p('SELECT id FROM alerts WHERE key = ?'),
       getAlert: p('SELECT * FROM alerts WHERE id = ?'),
-      pendingDrains: p(`SELECT * FROM alerts WHERE type = 'fuel_drain' AND extra LIKE '%"pending":true%' ORDER BY t`),
+      pendingDrains: p(`SELECT * FROM alerts WHERE type = 'fuel_drain' AND (extra LIKE '%"pending":true%' OR extra LIKE '%"watching":true%') ORDER BY t`),
       ack: p('UPDATE alerts SET acked = ?, acked_at = ?, updated_at = ? WHERE id = ?'),
       ackAll: p('UPDATE alerts SET acked = 1, acked_at = ?, updated_at = ? WHERE acked = 0'),
       ackAllImei: p('UPDATE alerts SET acked = 1, acked_at = ?, updated_at = ? WHERE acked = 0 AND imei = ?'),
@@ -129,10 +133,10 @@ export class Store {
       settingsLike: p('SELECT k, v FROM settings WHERE k LIKE ?'),
       pruneLevels: p('DELETE FROM levels WHERE t < ?'),
       // refuels and fuel drains are the permanent fuel ledger: never pruned
-      pruneAlerts: p(`DELETE FROM alerts WHERE t < ? AND type NOT IN (${LEDGER_TYPES.map((x) => `'${x}'`).join(', ')})`),
+      pruneAlerts: p(`DELETE FROM alerts WHERE t < ? AND type NOT IN (${LEDGER_TYPES.map((x) => `'${x}'`).join(', ')}) AND NOT ${KEPT_OFFLINE_FUEL}`),
       ledgerAlerts: p(`SELECT * FROM alerts WHERE type IN (${LEDGER_TYPES.map((x) => `'${x}'`).join(', ')})
         ORDER BY t DESC, id DESC`),
-      setReview: p('UPDATE alerts SET verdict = ?, note = ?, reviewed_at = ?, updated_at = ? WHERE id = ?'),
+      setReview: p('UPDATE alerts SET verdict = ?, note = ?, reviewed_at = ?, reviewed_by = ?, updated_at = ? WHERE id = ?'),
       firstSampleEver: p('SELECT MIN(t) AS t FROM samples'),
       getMeta: p('SELECT v FROM meta WHERE k = ?'),
       setMeta: p('INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v'),
@@ -164,7 +168,10 @@ export class Store {
         BEGIN SELECT RAISE(ABORT, 'tracker data of the last 30 days cannot be deleted'); END;
       CREATE TRIGGER IF NOT EXISTS fuel_ledger_keep BEFORE DELETE ON alerts
         WHEN OLD.type IN (${LEDGER_TYPES.map((x) => `'${x}'`).join(', ')})
-        BEGIN SELECT RAISE(ABORT, 'refuels and fuel drops cannot be deleted'); END;`);
+        BEGIN SELECT RAISE(ABORT, 'refuels and fuel drops cannot be deleted'); END;
+      CREATE TRIGGER IF NOT EXISTS offline_fuel_keep BEFORE DELETE ON alerts
+        WHEN ${KEPT_OFFLINE_FUEL.replace(/\btype\b/g, 'OLD.type').replace(/\btitle\b/g, 'OLD.title')}
+        BEGIN SELECT RAISE(ABORT, 'fuel changes while the tracker was offline cannot be deleted'); END;`);
     this.db.prepare("INSERT INTO meta (k, v) VALUES ('schema', '2') ON CONFLICT (k) DO UPDATE SET v = excluded.v").run();
   }
 
@@ -378,9 +385,10 @@ export class Store {
     return this.st.ongoing.all(imei, type);
   }
 
-  /** Owner's review: verdict null (unchecked) | 'confirmed' | 'false_alarm', note text or null. */
-  setReview(id, verdict, note, now = Date.now()) {
-    return Number(this.st.setReview.run(verdict ?? null, note ?? null, now, now, id).changes) > 0;
+  /** Review: verdict null (unchecked) | 'confirmed' | 'false_alarm', note text or null; by null
+   *  (a person) or 'officer' (Автомат шалгалт gave it; a person's later verdict replaces it). */
+  setReview(id, verdict, note, now = Date.now(), by = null) {
+    return Number(this.st.setReview.run(verdict ?? null, note ?? null, now, by ?? null, now, id).changes) > 0;
   }
 
   /** Every refuel and fuel_drain alert ever stored, newest first (the fuel ledger). */

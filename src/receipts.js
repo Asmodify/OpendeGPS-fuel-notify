@@ -11,7 +11,11 @@ import { litersAt } from './ledger.js';
 const HOUR = 3600e3;
 const DAY = 24 * HOUR;
 export const RECEIPTS_KEY = 'receipts';
-export const RECEIPTS_MAX = 5000;
+// receipts dated more than this long ago leave the list (the receipt_mismatch alerts are kept as
+// long as other alerts, 90 days). Longer than the Open Tee feed's daily re-read (opentee.js
+// RESCAN_DAYS, 75), so the re-read never adds back what was let go. (Until 2026-12-16 the list was
+// capped at 5000 receipts, the oldest dropped silently - one or two months of the fleet.)
+export const RECEIPTS_KEEP_DAYS = 90;
 // a receipt is "short" when at least this much of it is missing from the tank
 export const MISSING_MIN_L = 20;
 export const MISSING_MIN_PCT = 5;
@@ -147,6 +151,15 @@ export function receiptId(r) {
   return `r${h.toString(36)}${s.length.toString(36)}`;
 }
 
+/** The time a receipt can match a refuel in: { at, from, to } (ms). */
+export function receiptWindow(r, tzMin = 480) {
+  const at = localMs(r.date, r.time, tzMin);
+  const from = r.time ? at - TIME_WINDOW_MS : at - DAY_BEFORE_MS;
+  // a receipt dated over two days ('24/25') may match a refuel on either day
+  const to = r.time ? at + TIME_WINDOW_MS : localMs(r.dateTo || r.date, null, tzMin) + DAY + DAY_AFTER_MS;
+  return { at, from, to };
+}
+
 /**
  * Checks each receipt against the refuels.
  *   receipts: stored rows { id, imei, vehicle, date, time, litres, addedAt }
@@ -169,17 +182,15 @@ export function matchReceipts(receipts, refuels, { calFor, hasFuel = () => true,
   }
   const taken = new Set();
   const out = new Map();
-  // big receipts first, so each takes the big refuel of its day and the top-ups go to small ones
-  for (const r of [...receipts].sort((a, b) => b.litres - a.litres)) {
+  // big receipts first, so each takes the big refuel of its day and the top-ups go to small ones;
+  // a receipt read late from an import (backfill) only gets the refuels the others left
+  for (const r of [...receipts].sort((a, b) => (a.backfill ? 1 : 0) - (b.backfill ? 1 : 0) || b.litres - a.litres)) {
     const res = { ...r, status: 'ok', refuel: null, missing: null, room: null, nofit: false };
     out.set(r.id, res);
     if (!hasFuel(r.imei)) { res.status = 'nosensor'; continue; }
     const cal = calFor(r.imei) || {};
     const L = (mv) => (Number.isFinite(mv) ? litersAt(mv, cal) : null);
-    const at = localMs(r.date, r.time, tzMin);
-    const from = r.time ? at - TIME_WINDOW_MS : at - DAY_BEFORE_MS;
-    // a receipt dated over two days ('24/25') may match a refuel on either day
-    const to = r.time ? at + TIME_WINDOW_MS : localMs(r.dateTo || r.date, null, tzMin) + DAY + DAY_AFTER_MS;
+    const { at, from, to } = receiptWindow(r, tzMin);
     let best = null;
     for (const a of byImei.get(r.imei) || []) {
       const t = a.fromT ?? a.t;
@@ -230,4 +241,60 @@ export function receiptTotals(list) {
   }
   for (const k of ['litres', 'wentIn', 'missing']) t[k] = round1(t[k]);
   return t;
+}
+
+/**
+ * Receipts read late from an import (backfill) that may be the same fill as a receipt already in
+ * the list (a station's monthly list row and the driver's own entry): same truck, dated within 2
+ * days, litres within 10 L or 3 %. Each list receipt pairs with one at most.
+ *
+ * Two real fills of a similar size two days apart look the same, so a pair is a sure double only
+ * when the tank tells: both receipts can match the same one refuel, and there is no second refuel
+ * in their time (refuels: matchReceipts' shape). Then the late row is left out. Any other pair
+ * stays counted, marked for a person to look at (2026-12-16: an automatic "double" must never
+ * hide a loss). Without refuels nothing is sure.
+ * Returns { sure: Map backfill id -> the id it repeats, maybe: Map backfill id -> the id }.
+ * 2026-12-14: 3647УБТ 11-12 440.49 L (list) = 11-13 440 L (app).
+ */
+export function receiptDuplicates(receipts, { refuels = null, tzMin = 480 } = {}) {
+  const DAY_MS = 24 * 3600e3;
+  const day = (d) => Date.parse(`${d}T00:00:00Z`);
+  const own = receipts.filter((r) => !r.backfill);
+  const used = new Set();
+  const sure = new Map();
+  const maybe = new Map();
+  for (const b of receipts.filter((r) => r.backfill).sort((x, y) => y.litres - x.litres)) {
+    let best = null;
+    for (const r of own) {
+      if (used.has(r.id) || r.imei !== b.imei) continue;
+      const dd = Math.min(...[b.date, b.dateTo || b.date].flatMap((x) => [r.date, r.dateTo || r.date].map((y) => Math.abs(day(x) - day(y)))));
+      const dl = Math.abs(r.litres - b.litres);
+      if (dd > 2 * DAY_MS || dl > Math.max(10, b.litres * 0.03)) continue;
+      const score = dd / DAY_MS + dl / 10;
+      if (!best || score < best.score) best = { r, score };
+    }
+    if (!best) continue;
+    used.add(best.r.id);
+    let one = false;
+    if (Array.isArray(refuels)) {
+      const wb = receiptWindow(b, tzMin);
+      const wr = receiptWindow(best.r, tzMin);
+      const inside = (t, w) => t >= w.from && t <= w.to;
+      const near = refuels.filter((a) => a && a.imei === b.imei && Number.isFinite(a.fromT ?? a.t))
+        .map((a) => a.fromT ?? a.t).filter((t) => inside(t, wb) || inside(t, wr));
+      one = near.length === 1 && inside(near[0], wb) && inside(near[0], wr);
+    }
+    (one ? sure : maybe).set(b.id, best.r.id);
+  }
+  return { sure, maybe };
+}
+
+/** Whether a receipt is still kept (dated within RECEIPTS_KEEP_DAYS of now, local days). */
+export function receiptKept(r, now = Date.now(), tzMin = 480) {
+  const oldest = new Date(now + tzMin * 60e3 - RECEIPTS_KEEP_DAYS * DAY).toISOString().slice(0, 10);
+  return String(r?.dateTo || r?.date || '') >= oldest;
+}
+/** The receipts still kept (see receiptKept). */
+export function pruneReceipts(list, now = Date.now(), tzMin = 480) {
+  return (list || []).filter((r) => receiptKept(r, now, tzMin));
 }

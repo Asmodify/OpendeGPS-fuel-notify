@@ -413,6 +413,7 @@ async function api(req, res, url) {
       groups: engine.groups(),
       serverTimeMs: Date.now(),
       timezone: engine.cfg.timezone,
+      tzOffsetMinutes: engine.tzOffsetMin ?? 480,
       severities: ['critical', 'warning', 'info'],
       mode: 'cloud',
       features: { sse: false, windowsToast: false, excelFile: false, openFolder: false },

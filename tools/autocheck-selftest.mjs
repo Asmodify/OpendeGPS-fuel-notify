@@ -9,7 +9,7 @@ import path from 'node:path';
 import { gapCases, roomCases, sensorDay, sensorCase, dayBalance, balanceCase, transferCases, afterfillCases, fitNorm } from '../src/autocheck.js';
 import { loadConfig } from '../src/config.js';
 import { openDb } from '../src/db.js';
-import { Engine } from '../src/engine.js';
+import { Engine, autoCheckDays } from '../src/engine.js';
 
 let failed = 0;
 let passed = 0;
@@ -48,7 +48,8 @@ function series(start, segs, step = 2 * MIN) {
   const gapEnd = a[a.length - 1].t + 4 * HOUR;
   const b = series(gapEnd, [{ min: 600, from: 220 }]);
   const c = gapCases({ rows: [...a, ...b], from: T - 7 * HOUR, to: T + 24 * HOUR, cal, th });
-  check('GPS gap: 80 L lower after a 4 h silence parked -> case', c.length === 1 && c[0].rule === 'gap' && Math.abs(c[0].lostL - 80) < 3, c[0]);
+  // 80 L lower; up to 3 idle hours are allowed for since 2026-12-03 (30 L here), 50 L unexplained
+  check('GPS gap: 80 L lower after a 4 h silence parked -> case', c.length === 1 && c[0].rule === 'gap' && c[0].facts.before.v - c[0].facts.after.v === 80 && Math.abs(c[0].lostL - 50) < 3, c[0]);
   const flat = series(gapEnd, [{ min: 600, from: 300 }]);
   check('GPS gap: same level after -> no case', gapCases({ rows: [...a, ...flat], from: T - 7 * HOUR, to: T + 24 * HOUR, cal, th }).length === 0);
   // turned up 200 km away 4 h later, 220 L: 100 L/h ceiling covers 80 L -> no case
@@ -172,14 +173,74 @@ function series(start, segs, step = 2 * MIN) {
     check('second opinion: a second run asks nothing new', asked.length === n, asked.length);
     check('nightly run twice: no duplicate cases', again === 0 && engine.queryAlerts({ types: ['auto_check'], limit: 50 }).length === list.length, again);
     const id = list[0]?.id;
-    const rv = id ? engine.reviewAlert(id, { verdict: 'false_alarm', note: 'test' }) : null;
+    // 30 L or more: a second person must agree (2026-12-03)
+    if (id) engine.reviewAlert(id, { verdict: 'false_alarm', reason: 'sensor', note: 'test' }, 'p1');
+    const rv = id ? engine.reviewAlert(id, { verdict: 'false_alarm', reason: 'sensor', note: 'test' }, 'p2') : null;
     check('a person can mark an automatic-check case', rv?.verdict === 'false_alarm', rv?.verdict);
-    // due only once a day, after 01:00 local
+    // first look after 01:00, final run after 09:00 (both once)
     engine.historyReady = true;
+    db.setSetting('autocheck', '2026-11-03');
+    db.setSetting('autocheck:final', '2026-11-03');
     const due0 = engine.runAutoCheckIfDue(Date.UTC(2026, 10, 4, 16, 30)); // 00:30 local 11-05
     const due1 = engine.runAutoCheckIfDue(Date.UTC(2026, 10, 4, 17, 30)); // 01:30 local 11-05
     const due2 = engine.runAutoCheckIfDue(Date.UTC(2026, 10, 4, 18, 30));
-    check('due: not before 01:00, once after it', due0 === null && due1 !== null && due2 === null, { due0, due1, due2 });
+    const due3 = engine.runAutoCheckIfDue(Date.UTC(2026, 10, 5, 1, 30)); // 09:30 local 11-05: final
+    const due4 = engine.runAutoCheckIfDue(Date.UTC(2026, 10, 5, 2, 30));
+    await engine.officerChain;
+    check('due: not before 01:00, first look once after it, final once after 09:00', due0 === null && due1 !== null && due2 === null && due3 !== null && due4 === null && db.getSetting('autocheck:final', null) === '2026-11-04', { due0, due1, due2, due3, due4 });
+    const kept = id ? engine.queryAlerts({ types: ['auto_check'], limit: 50 }).find((x) => x.id === id) : null;
+    check('judged again: no duplicate cases, the person\'s verdict stays', engine.queryAlerts({ types: ['auto_check'], limit: 50 }).length === list.length && kept?.verdict === 'false_alarm', kept?.verdict);
+  } finally {
+    db.close?.();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// which days are judged when (autoCheckDays)
+{
+  const at = (d, h, m = 0) => Date.UTC(...d.split('-').map(Number).map((x, i) => (i === 1 ? x - 1 : x)), h - 8, m); // local UTC+8
+  const days = (now, lastRun, lastFinal) => autoCheckDays({ now, tzOffsetMin: 480, lastRun, lastFinal }).map((x) => `${x.day}${x.final ? '' : '?'}`).join(',');
+  check('days: 00:30, all done -> nothing', days(at('2026-11-05', 0, 30), '2026-11-03', '2026-11-03') === '');
+  check('days: 01:30 -> first look at yesterday', days(at('2026-11-05', 1, 30), '2026-11-03', '2026-11-03') === '2026-11-04?');
+  check('days: 09:30 -> yesterday again, with the morning\'s readings', days(at('2026-11-05', 9, 30), '2026-11-04', '2026-11-03') === '2026-11-04');
+  check('days: 09:30 after that -> nothing', days(at('2026-11-05', 9, 45), '2026-11-04', '2026-11-04') === '');
+  check('days: down 3 days -> every missed day, oldest first', days(at('2026-11-05', 10), '2026-11-01', '2026-11-01') === '2026-11-02,2026-11-03,2026-11-04');
+  check('days: down 3 days, back at 03:00 -> missed days, then a first look', days(at('2026-11-05', 3), '2026-11-01', '2026-11-01') === '2026-11-02,2026-11-03,2026-11-04?');
+  const long = days(at('2026-11-30', 10), '2026-11-01', '2026-11-01').split(',');
+  check('days: down a month -> the last 7 days only', long.length === 7 && long[0] === '2026-11-23' && long[6] === '2026-11-29', long);
+  check('days: first run after this change -> the day that only had a first look is judged again', days(at('2026-11-05', 10), '2026-11-04', null) === '2026-11-04');
+  check('days: first run ever -> the week before', days(at('2026-11-05', 10), null, null).split(',').length === 7);
+}
+
+// a night silence across midnight (23:00 - 06:00) is judged once the morning's readings are in
+{
+  const IMEI = '999999061234501';
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ftw-autocheck-night-'));
+  const db = openDb(dir);
+  try {
+    const cfg = loadConfig({ DATA_DIR: dir, NO_BACKFILL: '1' });
+    cfg.excelFile = '';
+    cfg.calibrations = { [IMEI]: { tankLiters: 500, table: [[0, 0], [10000, 500]] } };
+    const engine = new Engine({ cfg, db, hub: null });
+    await engine.loadDetector();
+    engine.applyObjects([{
+      imei: IMEI, name: '5678ӨМЕ/Түлшний мэдрэгчтэй/', group_name: 'Test', dt_tracker: '2026-11-04 23:00:00', dt_server: '2026-11-04 23:00:00',
+      lat: '43.6', lng: '105.5', speed: '0', params: { io9: '6000', io239: '0', io66: '25500' },
+    }], T + 23 * HOUR);
+    engine.historyReady = true;
+    db.setSetting('autocheck', '2026-11-03');
+    db.setSetting('autocheck:final', '2026-11-03');
+    const evening = series(T + 14 * HOUR, [{ min: 540, from: 300 }]); // 14:00 - 23:00, 300 L
+    db.insertSamples(IMEI, evening.map((s) => ({ ...s, ign: 0, odo: null })));
+    engine.runAutoCheckIfDue(T + 25 * HOUR + 30 * MIN); // 01:30: the silence has not ended yet
+    const n0 = engine.queryAlerts({ types: ['auto_check'], limit: 50 }).filter((x) => x.imei === IMEI).length;
+    const morning = series(T + 30 * HOUR, [{ min: 300, from: 200 }]); // back at 06:00, 100 L lower
+    db.insertSamples(IMEI, morning.map((s) => ({ ...s, ign: 0, odo: null })));
+    engine.runAutoCheckIfDue(T + 33 * HOUR + 30 * MIN); // 09:30: final run of 11-04
+    const got = engine.queryAlerts({ types: ['auto_check'], limit: 50 }).filter((x) => x.imei === IMEI);
+    check('night silence 23:00-06:00, 100 L lower: nothing at 01:30, a case at 09:30', n0 === 0 && got.length === 1 && /GPS/.test(got[0].title), { n0, got: got.map((x) => x.title) });
+    engine.runAutoCheck('2026-11-04', T + 34 * HOUR);
+    check('night silence: judged again -> still one case', engine.queryAlerts({ types: ['auto_check'], limit: 50 }).filter((x) => x.imei === IMEI).length === 1);
   } finally {
     db.close?.();
     fs.rmSync(dir, { recursive: true, force: true });

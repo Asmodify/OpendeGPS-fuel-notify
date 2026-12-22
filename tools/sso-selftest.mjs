@@ -4,7 +4,7 @@
 //   node --no-warnings tools/sso-selftest.mjs
 import http from 'node:http';
 import assert from 'node:assert/strict';
-import { createHandler, adminWebUser } from '../src/routes.js';
+import { createHandler, adminWebUser, clientIp, makeAuth } from '../src/routes.js';
 
 const TOKENS = {
   'admin-token-0123456789abcdef': { id: 'u1', readOnly: false },
@@ -22,6 +22,25 @@ const call = (p, { method = 'GET', body, cookie } = {}) => fetch(base + p, {
 const cookieOf = (res) => (res.headers.get('set-cookie') || '').split(';')[0];
 let n = 0;
 const ok = (name) => { n++; console.log('ok', name); };
+
+// the sign-in limit: the address our proxy saw, and a full list forgets the oldest only
+{
+  const req = (xff) => ({ headers: { 'x-forwarded-for': xff }, socket: { remoteAddress: '127.0.0.1' } });
+  assert.equal(clientIp(req('6.6.6.6, 203.0.113.9'), true), '203.0.113.9');
+  assert.equal(clientIp(req('203.0.113.9'), true), '203.0.113.9');
+  assert.equal(clientIp(req('6.6.6.6, 203.0.113.9'), false), '127.0.0.1');
+  ok('behind the proxy the right-most X-Forwarded-For entry counts, not the one the client wrote');
+  const auth = makeAuth({ dashboardPassword: 'pw-for-test-only', sessionSecret: 'y'.repeat(64) });
+  const t0 = Date.now();
+  const other = (k) => `10.${k >> 16}.${(k >> 8) & 255}.${k & 255}`;
+  for (let k = 0; k < 9999; k++) auth.check(other(k), 'wrong', t0);
+  for (let k = 0; k < 10; k++) auth.check('198.51.100.7', 'wrong', t0 + 1);
+  assert.throws(() => auth.check('198.51.100.7', 'pw-for-test-only', t0 + 1), /олон удаа/);
+  auth.check(other(10000), 'wrong', t0 + 2); // the list is full: one more address
+  assert.throws(() => auth.check('198.51.100.7', 'pw-for-test-only', t0 + 3), /олон удаа/, 'a full list does not reset a recent attacker');
+  assert.doesNotThrow(() => auth.check(other(0), 'wrong', t0 + 3)); // the oldest was forgotten
+  ok('a full list of failing addresses forgets the oldest, not the one that keeps failing');
+}
 
 try {
   assert.equal((await call('/api/status')).status, 401); ok('no cookie = login required');
