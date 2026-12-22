@@ -456,7 +456,8 @@ export class OpenTeeLink {
   /**
    * Reads the receipt feed and adds / updates receipts in the list. `rescanFrom` null: from the
    * saved cursor, which moves on. Else a cursor of its own (the daily re-read): only receipts not
-   * in the list yet are added, marked `backfill` (checked here, the result not sent back).
+   * in the list yet are added, marked `backfill` (checked here, the result not sent back unless
+   * the feed says the receipt has no check yet).
    * Returns whether the list changed.
    */
   async readReceiptFeed(now, rescanFrom) {
@@ -479,6 +480,8 @@ export class OpenTeeLink {
           if (rescanFrom) {
             if (byId.has(r.id)) continue; // the re-read only adds what the cursor missed
             r.backfill = true;
+            // entered late by the office and never checked: Open Teever waits for this check
+            if (x.checked === false) r.sendCheck = true;
           }
           noTracker.delete(r.entryId);
           const old = byId.get(r.id);
@@ -507,7 +510,7 @@ export class OpenTeeLink {
     const sentHashes = this.metaJson(CHECKS_KEY, {});
     const checks = [];
     for (const r of this.engine.receiptResults(now)) {
-      if (!r.entryId || r.backfill) continue; // a re-read import keeps its own check
+      if (!r.entryId || (r.backfill && !r.sendCheck)) continue; // a re-read import keeps its own check
       checks.push(toReceiptCheck(r));
     }
     for (const id of this.metaJson(NO_TRACKER_KEY, [])) checks.push({ id, status: 'nosensor' });

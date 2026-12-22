@@ -14,6 +14,8 @@ const feed = [
   { id: 'aaaaaaaa-0000-0000-0000-000000000001', imei: IMEI, liters: 400, at: '2026-11-03T04:00:00.000000Z' }, // SQL import, dated back
   { id: 'aaaaaaaa-0000-0000-0000-000000000002', imei: IMEI, liters: 300, at: '2026-12-13T05:00:00.000000Z' }, // app, normal
   { id: 'aaaaaaaa-0000-0000-0000-000000000003', imei: 'unknown', liters: 200, at: '2026-11-10T05:00:00.000000Z' }, // no tracker
+  { id: 'aaaaaaaa-0000-0000-0000-000000000004', imei: IMEI, liters: 350, at: '2026-11-20T04:00:00.000000Z', checked: false }, // entered late by the office
+  { id: 'aaaaaaaa-0000-0000-0000-000000000005', imei: IMEI, liters: 250, at: '2026-11-21T04:00:00.000000Z', checked: true }, // import with its own check
 ];
 const posts = [];
 const fetchImpl = async (url, opts) => {
@@ -75,6 +77,8 @@ await link.pushReceiptChecks(now);
 const sent = posts.flatMap((p) => p.checks.map((c) => c.id));
 assert.ok(sent.includes(feed[1].id), 'the app receipt check is sent');
 assert.ok(!sent.includes(feed[0].id), 'the backfill receipt check is not sent');
+assert.ok(sent.includes(feed[3].id), 'a late receipt the server has no check for is sent');
+assert.ok(!sent.includes(feed[4].id), 'a late receipt already checked keeps its check');
 pass('the check of a re-read receipt stays here; the app receipt check is sent');
 
 // 5. the officer looks at receipt shortfalls, also old ones from a late import; it may confirm one
