@@ -347,8 +347,10 @@ export class Engine {
     const file = this.cfg.calibrations?.[imei];
     const over = this.vehicleSettings[imei]?.cal;
     const linear = file ? { emptyMv: file.emptyMv, fullMv: file.fullMv, tankLiters: file.tankLiters } : {};
-    if (isPlainObject(over) && Object.keys(over).length) return { ...base, ...linear, ...over, source: 'user' };
-    if (file) return { ...base, ...linear, table: file.table, source: 'gps-server' };
+    // the real tank size (calibrations.json capacityLiters), for "does the receipt fit"
+    const cap = file?.capacityLiters ? { capacityLiters: file.capacityLiters } : {};
+    if (isPlainObject(over) && Object.keys(over).length) return { ...base, ...linear, ...cap, ...over, source: 'user' };
+    if (file) return { ...base, ...linear, ...cap, table: file.table, source: 'gps-server' };
     return { ...base, source: 'default' };
   }
 
@@ -2200,7 +2202,7 @@ export class Engine {
         if (!mine.some((a) => a.type === 'fuel_drain' && (a.fromT ?? a.t) <= c.t && a.t >= c.fromT)) add(c);
       }
       // 1: receipt bigger than the tank's free room
-      for (const c of roomCases({ receipts: receipts.filter((r) => r.imei === imei && r.date === day), tankLiters: cal?.tankLiters })) add({ ...c, t: c.t ?? dayStart + 12 * HOUR });
+      for (const c of roomCases({ receipts: receipts.filter((r) => r.imei === imei && r.date === day), tankLiters: cal?.capacityLiters ?? cal?.tankLiters })) add({ ...c, t: c.t ?? dayStart + 12 * HOUR });
       // 15: sensor dead for days (each day's state kept, so the streak is known)
       const sKey = `${AUTOCHECK_KEY}:sensor:${imei}`;
       const hist = (this.db.getSetting(sKey, []) || []).filter((d) => d.day < day).slice(-59);
